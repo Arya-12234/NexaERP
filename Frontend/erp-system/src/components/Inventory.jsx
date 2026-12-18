@@ -197,6 +197,26 @@ const Inventory = () => {
 };
 
 // ── DASHBOARD ─────────────────────────────────────────────────
+function categoryOptions(payload) {
+  const rows = Array.isArray(payload)
+    ? payload
+    : (payload && Array.isArray(payload.results) ? payload.results : []);
+  return rows.flatMap((row) => {
+    if (!row || row.id == null || String(row.name || '').trim() === '') return [];
+    return [{ id: String(row.id), name: String(row.name) }];
+  });
+}
+
+function missingProductFields(product) {
+  const missing = [];
+  if (!String(product.sku || '').trim()) missing.push('SKU');
+  if (!String(product.name || '').trim()) missing.push('Name');
+  if (!String(product.category || '').trim()) missing.push('Category');
+  const cost = String(product.cost_price ?? '').trim();
+  if (cost === '' || Number.isNaN(Number(cost))) missing.push('Cost Price');
+  return missing;
+}
+
 function requestFailure(error) {
   if (!error) return 'failed';
   if (error.code === 'ERR_NO_ACCESS_TOKEN') return 'session';
@@ -406,6 +426,7 @@ const ProductsPanel = () => {
     preferred_supplier: '', lead_time_days: 7, description: '',
   });
   const [creating, setCreating] = useState(false);
+  const updateNewProduct = (patch) => setNewProduct((current) => ({ ...current, ...patch }));
   const [sessionExpired, setSessionExpired] = useState(false);
   const [restricted, setRestricted] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -429,7 +450,7 @@ const ProductsPanel = () => {
         setLoadFailed(false);
         setProducts(p.data.results || p.data);
         setWarehouses(w.data.results || w.data);
-        setCategories(c.data.results || c.data);
+        setCategories(categoryOptions(c.data));
       })
       .catch((error) => {
         if (requestId !== productRequest.current) return;
@@ -513,15 +534,19 @@ const ProductsPanel = () => {
   };
 
   const createProduct = async () => {
-    if (!newProduct.sku || !newProduct.name || !newProduct.category || !newProduct.cost_price) {
-      setErr('SKU, Name, Category and Cost Price are required.'); return;
+    const missing = missingProductFields(newProduct);
+    if (missing.length) {
+      setErr(`${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} required.`);
+      return;
     }
     setCreating(true); setErr(''); setMsg('');
     try {
       await inventoryApi.createProduct({
         ...newProduct,
-        category:      parseInt(newProduct.category),
-        cost_price:    parseFloat(newProduct.cost_price),
+        sku:           newProduct.sku.trim(),
+        name:          newProduct.name.trim(),
+        category:      Number.parseInt(newProduct.category, 10),
+        cost_price:    Number.parseFloat(newProduct.cost_price),
         selling_price: parseFloat(newProduct.selling_price) || 0,
         vat_rate:      parseFloat(newProduct.vat_rate) || 16,
         reorder_point: parseFloat(newProduct.reorder_point) || 0,
@@ -581,25 +606,25 @@ const ProductsPanel = () => {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 10, marginBottom: 10 }}>
             <div>
               <p style={{ margin: '0 0 4px', fontSize: 11, color: T.muted }}>SKU *</p>
-              <input value={newProduct.sku} onChange={e => setNewProduct({ ...newProduct, sku: e.target.value })} placeholder="e.g. SKU-0100"
+              <input value={newProduct.sku} onChange={e => updateNewProduct({ sku: e.target.value })} placeholder="e.g. SKU-0100"
                 style={{ width: '100%', border: `1px solid ${T.border}`, borderRadius: 6, padding: '7px 10px', fontSize: 12, boxSizing: 'border-box' }} />
             </div>
             <div style={{ gridColumn: '2 / 4' }}>
               <p style={{ margin: '0 0 4px', fontSize: 11, color: T.muted }}>Product Name *</p>
-              <input value={newProduct.name} onChange={e => setNewProduct({ ...newProduct, name: e.target.value })} placeholder="e.g. Dell Latitude Laptop"
+              <input value={newProduct.name} onChange={e => updateNewProduct({ name: e.target.value })} placeholder="e.g. Dell Latitude Laptop"
                 style={{ width: '100%', border: `1px solid ${T.border}`, borderRadius: 6, padding: '7px 10px', fontSize: 12, boxSizing: 'border-box' }} />
             </div>
             <div>
               <p style={{ margin: '0 0 4px', fontSize: 11, color: T.muted }}>Category *</p>
-              <select value={newProduct.category} onChange={e => setNewProduct({ ...newProduct, category: e.target.value })}
+              <select value={newProduct.category} onChange={e => updateNewProduct({ category: e.target.value })}
                 style={{ width: '100%', border: `1px solid ${T.border}`, borderRadius: 6, padding: '7px 10px', fontSize: 12, boxSizing: 'border-box' }}>
-                <option value="">Select Category</option>
+                <option value="">{categories.length ? 'Select Category' : 'No categories available'}</option>
                 {categories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
             </div>
             <div>
               <p style={{ margin: '0 0 4px', fontSize: 11, color: T.muted }}>Product Type</p>
-              <select value={newProduct.product_type} onChange={e => setNewProduct({ ...newProduct, product_type: e.target.value, track_stock: e.target.value === 'Goods' })}
+              <select value={newProduct.product_type} onChange={e => updateNewProduct({ product_type: e.target.value, track_stock: e.target.value === 'Goods' })}
                 style={{ width: '100%', border: `1px solid ${T.border}`, borderRadius: 6, padding: '7px 10px', fontSize: 12, boxSizing: 'border-box' }}>
                 <option value="Goods">Physical Goods</option>
                 <option value="Service">Service</option>
@@ -607,14 +632,14 @@ const ProductsPanel = () => {
             </div>
             <div>
               <p style={{ margin: '0 0 4px', fontSize: 11, color: T.muted }}>Unit of Measure</p>
-              <select value={newProduct.unit_of_measure} onChange={e => setNewProduct({ ...newProduct, unit_of_measure: e.target.value })}
+              <select value={newProduct.unit_of_measure} onChange={e => updateNewProduct({ unit_of_measure: e.target.value })}
                 style={{ width: '100%', border: `1px solid ${T.border}`, borderRadius: 6, padding: '7px 10px', fontSize: 12, boxSizing: 'border-box' }}>
                 {['Piece','Kg','Litre','Metre','Box','Carton','Hour','Month'].map(u => <option key={u}>{u}</option>)}
               </select>
             </div>
             <div>
               <p style={{ margin: '0 0 4px', fontSize: 11, color: T.muted }}>Valuation Method</p>
-              <select value={newProduct.valuation_method} onChange={e => setNewProduct({ ...newProduct, valuation_method: e.target.value })}
+              <select value={newProduct.valuation_method} onChange={e => updateNewProduct({ valuation_method: e.target.value })}
                 style={{ width: '100%', border: `1px solid ${T.border}`, borderRadius: 6, padding: '7px 10px', fontSize: 12, boxSizing: 'border-box' }}>
                 <option value="WAC">Weighted Average Cost (WAC)</option>
                 <option value="FIFO">First In First Out (FIFO)</option>
@@ -622,39 +647,39 @@ const ProductsPanel = () => {
             </div>
             <div>
               <p style={{ margin: '0 0 4px', fontSize: 11, color: T.muted }}>Cost Price (KES) *</p>
-              <input type="number" value={newProduct.cost_price} onChange={e => setNewProduct({ ...newProduct, cost_price: e.target.value })} placeholder="0"
+              <input type="number" value={newProduct.cost_price} onChange={e => updateNewProduct({ cost_price: e.target.value })} placeholder="0"
                 style={{ width: '100%', border: `1px solid ${T.border}`, borderRadius: 6, padding: '7px 10px', fontSize: 12, boxSizing: 'border-box' }} />
             </div>
             <div>
               <p style={{ margin: '0 0 4px', fontSize: 11, color: T.muted }}>Selling Price (KES)</p>
-              <input type="number" value={newProduct.selling_price} onChange={e => setNewProduct({ ...newProduct, selling_price: e.target.value })} placeholder="0"
+              <input type="number" value={newProduct.selling_price} onChange={e => updateNewProduct({ selling_price: e.target.value })} placeholder="0"
                 style={{ width: '100%', border: `1px solid ${T.border}`, borderRadius: 6, padding: '7px 10px', fontSize: 12, boxSizing: 'border-box' }} />
             </div>
             <div>
               <p style={{ margin: '0 0 4px', fontSize: 11, color: T.muted }}>VAT Rate (%)</p>
-              <input type="number" value={newProduct.vat_rate} onChange={e => setNewProduct({ ...newProduct, vat_rate: e.target.value })} placeholder="16"
+              <input type="number" value={newProduct.vat_rate} onChange={e => updateNewProduct({ vat_rate: e.target.value })} placeholder="16"
                 style={{ width: '100%', border: `1px solid ${T.border}`, borderRadius: 6, padding: '7px 10px', fontSize: 12, boxSizing: 'border-box' }} />
             </div>
             {newProduct.product_type === 'Goods' && (<>
               <div>
                 <p style={{ margin: '0 0 4px', fontSize: 11, color: T.muted }}>Reorder Point</p>
-                <input type="number" value={newProduct.reorder_point} onChange={e => setNewProduct({ ...newProduct, reorder_point: e.target.value })} placeholder="10"
+                <input type="number" value={newProduct.reorder_point} onChange={e => updateNewProduct({ reorder_point: e.target.value })} placeholder="10"
                   style={{ width: '100%', border: `1px solid ${T.border}`, borderRadius: 6, padding: '7px 10px', fontSize: 12, boxSizing: 'border-box' }} />
               </div>
               <div>
                 <p style={{ margin: '0 0 4px', fontSize: 11, color: T.muted }}>Reorder Quantity</p>
-                <input type="number" value={newProduct.reorder_quantity} onChange={e => setNewProduct({ ...newProduct, reorder_quantity: e.target.value })} placeholder="50"
+                <input type="number" value={newProduct.reorder_quantity} onChange={e => updateNewProduct({ reorder_quantity: e.target.value })} placeholder="50"
                   style={{ width: '100%', border: `1px solid ${T.border}`, borderRadius: 6, padding: '7px 10px', fontSize: 12, boxSizing: 'border-box' }} />
               </div>
               <div>
                 <p style={{ margin: '0 0 4px', fontSize: 11, color: T.muted }}>Lead Time (Days)</p>
-                <input type="number" value={newProduct.lead_time_days} onChange={e => setNewProduct({ ...newProduct, lead_time_days: e.target.value })} placeholder="7"
+                <input type="number" value={newProduct.lead_time_days} onChange={e => updateNewProduct({ lead_time_days: e.target.value })} placeholder="7"
                   style={{ width: '100%', border: `1px solid ${T.border}`, borderRadius: 6, padding: '7px 10px', fontSize: 12, boxSizing: 'border-box' }} />
               </div>
             </>)}
             <div style={{ gridColumn: '1 / -1' }}>
               <p style={{ margin: '0 0 4px', fontSize: 11, color: T.muted }}>Preferred Supplier</p>
-              <input value={newProduct.preferred_supplier} onChange={e => setNewProduct({ ...newProduct, preferred_supplier: e.target.value })} placeholder="Supplier name"
+              <input value={newProduct.preferred_supplier} onChange={e => updateNewProduct({ preferred_supplier: e.target.value })} placeholder="Supplier name"
                 style={{ width: '100%', border: `1px solid ${T.border}`, borderRadius: 6, padding: '7px 10px', fontSize: 12, boxSizing: 'border-box' }} />
             </div>
           </div>

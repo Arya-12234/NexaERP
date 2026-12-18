@@ -1,12 +1,15 @@
+import threading
+import time
 from datetime import date, timedelta
 from decimal import Decimal
 from io import StringIO
 from unittest.mock import patch
 
 from django.contrib.admin.sites import AdminSite
+from django.core.exceptions import ValidationError as ModelValidationError
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import IntegrityError, connection, transaction
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.test import RequestFactory, TestCase, TransactionTestCase
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -40,17 +43,53 @@ ENDPOINTS = [
 ]
 
 
+def seal_journal(entry, status):
+    """Move a draft fixture to a later status after its lines exist."""
+    if status == JournalEntry.Status.DRAFT:
+        return entry
+    if status == JournalEntry.Status.POSTED:
+        JournalEntry.objects.filter(pk=entry.pk).update(
+            status=status,
+            posted_at=timezone.now(),
+        )
+        entry.refresh_from_db()
+        return entry
+    if status == JournalEntry.Status.VOID:
+        return force_historical_status(entry, status)
+    JournalEntry.objects.filter(pk=entry.pk).update(status=status)
+    entry.refresh_from_db()
+    return entry
+
+
+def force_historical_status(entry, status):
+    """Load a posted shape the lifecycle no longer accepts.
+
+    The historical report still classifies one-line posted journals that
+    already exist. New writes cannot create that shape. Replica mode skips
+    the guard for this one status update, then normal checks resume.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute("SET LOCAL session_replication_role = replica")
+        cursor.execute(
+            'UPDATE "Finance_journalentry" SET status = %s WHERE id = %s',
+            [status, entry.pk],
+        )
+        cursor.execute("SET LOCAL session_replication_role = origin")
+    entry.refresh_from_db()
+    return entry
+
+
 def balanced_entry(status):
     debit_account = Account.objects.create(code=f"D{Account.objects.count()}", name="Cash", account_type="Asset")
     credit_account = Account.objects.create(code=f"C{Account.objects.count()}", name="Revenue", account_type="Revenue")
     entry = JournalEntry.objects.create(
         date=date(2026, 3, 1),
         description="Fixture entry",
-        status=status,
+        status=JournalEntry.Status.DRAFT,
     )
     JournalLine.objects.create(entry=entry, account=debit_account, debit=Decimal("15.00"))
     JournalLine.objects.create(entry=entry, account=credit_account, credit=Decimal("15.00"))
-    return entry
+    return seal_journal(entry, status)
 
 
 class FinanceEndpointPermissionTests(TestCase):
@@ -76,6 +115,19 @@ class FinanceEndpointPermissionTests(TestCase):
         self.assertEqual(draft.status, JournalEntry.Status.DRAFT)
         self.assertIsNone(draft.posted_at)
         self.assertEqual(posted.status, JournalEntry.Status.POSTED)
+        staff = make_user()
+        staff.is_staff = True
+        staff.save(update_fields=["is_staff"])
+        staff_client = APIClient()
+        staff_client.force_authenticate(user=staff)
+        staff_response = staff_client.post(
+            f"/api/finance/journal-entries/{draft.pk}/post/",
+            {},
+            format="json",
+        )
+        self.assertEqual(staff_response.status_code, 403)
+        draft.refresh_from_db()
+        self.assertEqual(draft.status, JournalEntry.Status.DRAFT)
         self.assertEqual(JournalEntry.objects.count(), journal_count)
         self.assertEqual(JournalLine.objects.count(), line_count)
 
@@ -342,7 +394,7 @@ class FinanceJournalIntegrityTests(TestCase):
         original = JournalEntry.objects.create(
             date=date(2026, 3, 19),
             description="Original",
-            status=JournalEntry.Status.POSTED,
+            status=JournalEntry.Status.DRAFT,
         )
         creator = grant(make_user(), "Finance.add_journalentry")
         client = APIClient()
@@ -369,13 +421,17 @@ class FinanceJournalIntegrityTests(TestCase):
 
     def test_posted_journal_admin_cannot_change_status_amounts_or_reverses(self):
         asset = Account.objects.create(code="ADM-CASH", name="Admin Cash", account_type="Asset")
+        revenue = Account.objects.create(code="ADM-REV", name="Admin Revenue", account_type="Revenue")
         entry = JournalEntry.objects.create(
             date=date(2026, 3, 19),
             description="Admin entry",
-            status=JournalEntry.Status.POSTED,
+            status=JournalEntry.Status.DRAFT,
         )
         line = JournalLine.objects.create(entry=entry, account=asset, debit=Decimal("15.00"), credit=Decimal("0.00"))
+        JournalLine.objects.create(entry=entry, account=revenue, debit=Decimal("0.00"), credit=Decimal("15.00"))
+        seal_journal(entry, JournalEntry.Status.POSTED)
         request = RequestFactory().get("/admin/finance/journalentry/")
+        request.user = make_user(superuser=True)
         entry_admin = JournalEntryAdmin(JournalEntry, AdminSite())
         inline = JournalLineInline(JournalEntry, entry_admin.admin_site)
         posted_fields = entry_admin.get_readonly_fields(request, entry)
@@ -393,6 +449,22 @@ class FinanceJournalIntegrityTests(TestCase):
         self.assertFalse(inline.has_delete_permission(request, entry))
         self.assertIn("debit", inline.get_readonly_fields(request, line))
         self.assertIn("credit", inline.get_readonly_fields(request, line))
+        self.assertIn("debit", inline.get_readonly_fields(request, entry))
+        self.assertIn("date", posted_fields)
+        self.assertIn("description", posted_fields)
+        self.assertNotIn("date", draft_fields)
+        entry.description = "Changed after posting"
+        with self.assertRaises(ModelValidationError):
+            entry.save()
+        entry.refresh_from_db()
+        self.assertEqual(entry.description, "Admin entry")
+        line.debit = Decimal("20.00")
+        with self.assertRaises(ModelValidationError):
+            line.save()
+        line.refresh_from_db()
+        self.assertEqual(line.debit, Decimal("15.00"))
+        self.assertFalse(entry_admin.has_delete_permission(request, entry))
+        self.assertTrue(entry_admin.has_delete_permission(request, draft))
 
     def test_posting_rejects_invalid_entries_without_changing_state(self):
         cases = (
@@ -467,11 +539,11 @@ class FinanceJournalIntegrityTests(TestCase):
         entry = JournalEntry.objects.create(
             date=date(2026, 3, 19),
             description="Already void",
-            status=JournalEntry.Status.VOID,
+            status=JournalEntry.Status.DRAFT,
         )
         JournalLine.objects.create(entry=entry, account=asset, debit=Decimal("15.00"))
         JournalLine.objects.create(entry=entry, account=revenue, credit=Decimal("15.00"))
-        return entry
+        return seal_journal(entry, JournalEntry.Status.VOID)
 
     def posted_entry(self):
         asset = Account.objects.create(code="POST-CASH", name="Posted Cash", account_type="Asset")
@@ -556,6 +628,8 @@ class FinanceHistoricalReversalReportTests(TestCase):
             "reverses": None,
         }
         values.update(overrides)
+        requested_status = values["status"]
+        values["status"] = JournalEntry.Status.DRAFT
         entry = JournalEntry.objects.create(**values)
         JournalLine.objects.create(
             entry=entry,
@@ -571,6 +645,8 @@ class FinanceHistoricalReversalReportTests(TestCase):
             debit=Decimal("0.00"),
             credit=Decimal("15.00"),
         )
+        if requested_status != JournalEntry.Status.DRAFT:
+            force_historical_status(entry, requested_status)
         entry.refresh_from_db()
         return entry
 
@@ -591,6 +667,8 @@ class FinanceHistoricalReversalReportTests(TestCase):
             "reverses": None,
         }
         values.update(overrides)
+        requested_status = values["status"]
+        values["status"] = JournalEntry.Status.DRAFT
         entry = JournalEntry.objects.create(**values)
         if swap:
             first = {
@@ -623,6 +701,8 @@ class FinanceHistoricalReversalReportTests(TestCase):
             ordered.append(second)
         for line in ordered:
             JournalLine.objects.create(entry=entry, **line)
+        if requested_status != JournalEntry.Status.DRAFT:
+            return force_historical_status(entry, requested_status)
         entry.refresh_from_db()
         return entry
 
@@ -755,11 +835,16 @@ class FinanceHistoricalReversalReportTests(TestCase):
     def fail_created_at(self):
         asset, revenue = self.accounts()
         original = self.make_original(asset, revenue)
-        candidate = self.make_candidate(original, asset, revenue)
+        candidate = self.make_candidate(
+            original,
+            asset,
+            revenue,
+            status=JournalEntry.Status.DRAFT,
+        )
         JournalEntry.objects.filter(pk=candidate.pk).update(
             created_at=original.created_at - timedelta(seconds=1)
         )
-        return candidate
+        return force_historical_status(candidate, JournalEntry.Status.POSTED)
 
     def fail_draft(self):
         asset, revenue = self.accounts()
@@ -830,9 +915,11 @@ class FinanceHistoricalReversalReportTests(TestCase):
             revenue,
             notes=JournalEntry.VOID_REVERSAL_NOTE_PREFIX,
         )
-        self_entry = self.make_original(asset, revenue, status=JournalEntry.Status.POSTED, description="Self")
-        self_entry.notes = f"{JournalEntry.VOID_REVERSAL_NOTE_PREFIX}{self_entry.reference}"
-        self_entry.save(update_fields=["notes"])
+        self_entry = self.make_original(asset, revenue, status=JournalEntry.Status.DRAFT, description="Self")
+        JournalEntry.objects.filter(pk=self_entry.pk).update(
+            notes=f"{JournalEntry.VOID_REVERSAL_NOTE_PREFIX}{self_entry.reference}"
+        )
+        force_historical_status(self_entry, JournalEntry.Status.POSTED)
 
         report = self.run_report()
         self.assertEqual(self.row(report, missing.id)["classification"], UNMATCHED)
@@ -857,6 +944,8 @@ class FinanceHistoricalReversalReportTests(TestCase):
             "notes": "",
         }
         values.update(overrides)
+        requested_status = values["status"]
+        values["status"] = JournalEntry.Status.DRAFT
         entry = JournalEntry.objects.create(**values)
         JournalLine.objects.create(
             entry=entry, account=asset, debit=Decimal("15.00"), credit=Decimal("0.00"), description=""
@@ -864,8 +953,7 @@ class FinanceHistoricalReversalReportTests(TestCase):
         JournalLine.objects.create(
             entry=entry, account=revenue, debit=Decimal("0.00"), credit=Decimal("15.00"), description=""
         )
-        entry.refresh_from_db()
-        return entry
+        return seal_journal(entry, requested_status)
 
     def test_note_prefix_on_a_normal_posted_journal_still_affects_balances(self):
         asset, revenue = self.accounts()
@@ -924,11 +1012,12 @@ class FinanceHistoricalReversalReportTests(TestCase):
             date=date(2026, 4, 1),
             description="VOID: Rent",
             source=JournalEntry.Source.SYSTEM,
-            status=JournalEntry.Status.POSTED,
+            status=JournalEntry.Status.DRAFT,
             notes="Rent accrual",
         )
         JournalLine.objects.create(entry=entry, account=asset, debit=Decimal("15.00"), credit=Decimal("0.00"))
         JournalLine.objects.create(entry=entry, account=revenue, debit=Decimal("0.00"), credit=Decimal("15.00"))
+        seal_journal(entry, JournalEntry.Status.POSTED)
 
         report = self.run_report()
         self.assertEqual(report["candidates"], [])
@@ -1094,21 +1183,28 @@ class FinanceHistoricalReversalReportTests(TestCase):
         first_row = self.row(first, candidate.id)
         line = candidate.lines.order_by("id").first()
 
-        JournalLine.objects.filter(pk=line.pk).update(credit=Decimal("15.01"))
-        second = self.run_report()
-        second_row = self.row(second, candidate.id)
-        self.assertNotEqual(second["report_checksum"], first["report_checksum"])
-        self.assertNotEqual(second_row["report_checksum"], first_row["report_checksum"])
-        self.assertEqual(second_row["classification"], AMBIGUOUS)
-        line.refresh_from_db()
-        self.assertEqual(line.credit, Decimal("15.01"))
-
-        JournalLine.objects.filter(pk=line.pk).update(credit=Decimal("15.00"))
-        third = self.run_report()
-        self.assertEqual(third["report_checksum"], first["report_checksum"])
-        self.assertEqual(self.row(third, candidate.id)["classification"], HIGH_CONFIDENCE)
+        with self.assertRaises(ModelValidationError):
+            JournalLine.objects.filter(pk=line.pk).update(credit=Decimal("15.01"))
         line.refresh_from_db()
         self.assertEqual(line.credit, Decimal("15.00"))
+        second = self.run_report()
+        self.assertEqual(second["report_checksum"], first["report_checksum"])
+        self.assertEqual(self.row(second, candidate.id)["classification"], HIGH_CONFIDENCE)
+        self.assertEqual(self.row(second, candidate.id)["report_checksum"], first_row["report_checksum"])
+
+        other_asset, other_revenue = self.accounts()
+        other_original = self.make_original(other_asset, other_revenue)
+        other = self.make_candidate(
+            other_original,
+            other_asset,
+            other_revenue,
+            amount=Decimal("15.01"),
+        )
+        third = self.run_report()
+        self.assertNotEqual(third["report_checksum"], first["report_checksum"])
+        self.assertEqual(self.row(third, candidate.id)["classification"], HIGH_CONFIDENCE)
+        self.assertEqual(self.row(third, other.id)["classification"], AMBIGUOUS)
+        self.assertEqual(self.run_report()["report_checksum"], third["report_checksum"])
 
     def test_mixed_ledger_report_does_not_change_rows_or_balances(self):
         safe_asset, safe_revenue = self.accounts()
@@ -1215,6 +1311,9 @@ def json_report(text):
 
 
 class PayrollAccountReportTests(TransactionTestCase):
+    # Keep the migrated permission rows restorable. A plain flush recreates
+    # content types and breaks later serialized_rollback tests.
+    serialized_rollback = True
     def account(self, code, name, account_type, *, active=True):
         return Account.objects.create(
             code=code,
@@ -1445,3 +1544,990 @@ class PayrollAccountReportRefusalTests(TestCase):
         self.assertIn("existing transaction", str(raised.exception))
         self.assertEqual(captured.captured_queries, [])
         self.assertEqual(Account.objects.count(), 0)
+
+
+class FinanceJournalLifecycleTests(TestCase):
+    def setUp(self):
+        self.user = grant(
+            make_user(),
+            "Finance.add_journalentry",
+            "Finance.post_journal",
+            "Finance.void_journal",
+            "Finance.view_journalentry",
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+
+    def draft_pair(self, code="LIFE"):
+        asset = Account.objects.create(code=f"{code}-CASH", name=f"{code} Cash", account_type="Asset")
+        revenue = Account.objects.create(code=f"{code}-REV", name=f"{code} Revenue", account_type="Revenue")
+        entry = JournalEntry.objects.create(
+            date=date(2026, 6, 1),
+            description=f"{code} draft",
+            status=JournalEntry.Status.DRAFT,
+        )
+        debit = JournalLine.objects.create(entry=entry, account=asset, debit=Decimal("15.00"))
+        credit = JournalLine.objects.create(entry=entry, account=revenue, credit=Decimal("15.00"))
+        return asset, revenue, entry, debit, credit
+
+    def test_draft_journal_can_be_created_and_edited(self):
+        asset = Account.objects.create(code="NEW-CASH", name="New Cash", account_type="Asset")
+        revenue = Account.objects.create(code="NEW-REV", name="New Revenue", account_type="Revenue")
+        response = self.client.post(
+            "/api/finance/journal-entries/",
+            {
+                "date": "2026-06-01",
+                "description": "Draft from API",
+                "lines": [
+                    {"account": asset.pk, "debit": "10.00", "credit": "0.00"},
+                    {"account": revenue.pk, "debit": "0.00", "credit": "10.00"},
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201, getattr(response, "data", None))
+        self.assertNotIn("Traceback", str(response.data))
+        entry = JournalEntry.objects.get(pk=response.data["id"])
+        self.assertEqual(entry.status, JournalEntry.Status.DRAFT)
+        debit = entry.lines.get(debit__gt=0)
+        credit = entry.lines.get(credit__gt=0)
+        debit.debit = Decimal("12.50")
+        debit.description = "Edited draft"
+        debit.save()
+        credit.credit = Decimal("12.50")
+        credit.save()
+        extra = JournalLine.objects.create(entry=entry, account=asset, debit=Decimal("1.00"))
+        entry.lines.filter(pk=extra.pk).delete()
+        entry.refresh_from_db()
+        self.assertEqual(entry.get_total_debits(), Decimal("12.50"))
+        self.assertTrue(entry.is_balanced())
+        entry.description = "Renamed draft"
+        entry.save()
+        entry.refresh_from_db()
+        self.assertEqual(entry.description, "Renamed draft")
+
+    def test_posting_requires_a_decimal_balance(self):
+        _, _, entry, _, _ = self.draft_pair("BAL")
+        entry.post()
+        entry.refresh_from_db()
+        self.assertEqual(entry.status, JournalEntry.Status.POSTED)
+        self.assertIsNotNone(entry.posted_at)
+
+        unbalanced = JournalEntry.objects.create(
+            date=date(2026, 6, 1),
+            description="Unbalanced",
+            status=JournalEntry.Status.DRAFT,
+        )
+        asset = Account.objects.get(code="BAL-CASH")
+        revenue = Account.objects.get(code="BAL-REV")
+        JournalLine.objects.create(entry=unbalanced, account=asset, debit=Decimal("15.00"))
+        JournalLine.objects.create(entry=unbalanced, account=revenue, credit=Decimal("10.00"))
+        with self.assertRaises(ModelValidationError) as raised:
+            unbalanced.post()
+        self.assertEqual(
+            raised.exception.messages[0],
+            "Entry is not balanced. Debits: 15.00, Credits: 10.00",
+        )
+        unbalanced.refresh_from_db()
+        self.assertEqual(unbalanced.status, JournalEntry.Status.DRAFT)
+
+    def test_decimal_tenths_stay_exact(self):
+        asset = Account.objects.create(code="DEC-CASH", name="Decimal Cash", account_type="Asset")
+        revenue = Account.objects.create(code="DEC-REV", name="Decimal Revenue", account_type="Revenue")
+        entry = JournalEntry.objects.create(
+            date=date(2026, 6, 1),
+            description="Tenths",
+            status=JournalEntry.Status.DRAFT,
+        )
+        JournalLine.objects.create(entry=entry, account=asset, debit=Decimal("0.10"))
+        JournalLine.objects.create(entry=entry, account=asset, debit=Decimal("0.20"))
+        JournalLine.objects.create(entry=entry, account=revenue, credit=Decimal("0.30"))
+        self.assertIsInstance(entry.get_total_debits(), Decimal)
+        self.assertEqual(entry.get_total_debits(), Decimal("0.30"))
+        self.assertEqual(entry.get_total_credits(), Decimal("0.30"))
+        entry.post()
+        asset.refresh_from_db()
+        self.assertEqual(asset.balance, Decimal("0.30"))
+
+    def test_posting_twice_is_rejected(self):
+        _, _, entry, _, _ = self.draft_pair("TWICE")
+        entry.post()
+        with self.assertRaises(ModelValidationError) as raised:
+            JournalEntry.objects.get(pk=entry.pk).post()
+        self.assertEqual(raised.exception.messages[0], "This entry has already been posted.")
+        again = self.client.post(f"/api/finance/journal-entries/{entry.pk}/post/", {}, format="json")
+        self.assertEqual(again.status_code, 400)
+        self.assertEqual(again.data["detail"], "This entry has already been posted.")
+        self.assertNotIn("Traceback", str(again.data))
+
+    def test_posted_and_void_lines_cannot_be_inserted_edited_moved_or_deleted(self):
+        asset, revenue, entry, debit, credit = self.draft_pair("LOCK")
+        entry.post()
+        other = JournalEntry.objects.create(
+            date=date(2026, 6, 2),
+            description="Other draft",
+            status=JournalEntry.Status.DRAFT,
+        )
+        JournalLine.objects.create(entry=other, account=asset, debit=Decimal("4.00"))
+        JournalLine.objects.create(entry=other, account=revenue, credit=Decimal("4.00"))
+        attempts = []
+
+        def record(action):
+            with self.assertRaises(ModelValidationError):
+                action()
+
+        record(lambda: JournalLine.objects.create(entry=entry, account=asset, debit=Decimal("1.00")))
+        record(lambda: entry.lines.create(account=asset, debit=Decimal("1.00")))
+        record(lambda: JournalLine.objects.bulk_create([
+            JournalLine(entry=entry, account=asset, debit=Decimal("1.00"), credit=Decimal("0.00")),
+        ]))
+        record(lambda: JournalLine.objects.filter(pk=debit.pk).update(debit=Decimal("16.00")))
+        debit.debit = Decimal("16.00")
+        record(lambda: debit.save())
+        debit.refresh_from_db()
+        self.assertEqual(debit.debit, Decimal("15.00"))
+        record(lambda: debit.delete())
+        record(lambda: JournalLine.objects.filter(pk=credit.pk).delete())
+        record(lambda: entry.lines.all().delete())
+        debit.entry = other
+        record(lambda: debit.save())
+        moved = other.lines.get(debit__gt=0)
+        moved.entry = entry
+        record(lambda: moved.save())
+        record(lambda: entry.delete())
+        record(lambda: JournalEntry.objects.filter(pk=entry.pk).delete())
+        self.assertEqual(entry.lines.count(), 2)
+        entry.refresh_from_db()
+        self.assertEqual(entry.status, JournalEntry.Status.POSTED)
+
+        voided = self.client.post(f"/api/finance/journal-entries/{entry.pk}/void/", {}, format="json")
+        self.assertEqual(voided.status_code, 200, getattr(voided, "data", None))
+        entry.refresh_from_db()
+        reversal = JournalEntry.objects.get(reverses=entry)
+        self.assertNotEqual(reversal.pk, entry.pk)
+        self.assertEqual(reversal.status, JournalEntry.Status.POSTED)
+        self.assertEqual(line_rows(entry), [
+            (asset.pk, Decimal("15.00"), Decimal("0.00")),
+            (revenue.pk, Decimal("0.00"), Decimal("15.00")),
+        ])
+        record(lambda: JournalLine.objects.create(entry=entry, account=asset, debit=Decimal("1.00")))
+        record(lambda: JournalLine.objects.create(entry=reversal, account=asset, debit=Decimal("1.00")))
+        duplicate = self.client.post(f"/api/finance/journal-entries/{entry.pk}/void/", {}, format="json")
+        self.assertEqual(duplicate.status_code, 400)
+        self.assertEqual(duplicate.data["detail"], "Only posted entries can be voided.")
+        self.assertEqual(JournalEntry.objects.filter(reverses=entry).count(), 1)
+        self.assertNotIn("Traceback", str(duplicate.data))
+
+    def test_inactive_account_cannot_be_posted_or_used_on_create(self):
+        asset, revenue, entry, _, _ = self.draft_pair("DEAD")
+        asset.is_active = False
+        asset.save(update_fields=["is_active"])
+        with self.assertRaises(ModelValidationError) as raised:
+            entry.post()
+        self.assertEqual(raised.exception.messages[0], "Cannot post a journal that uses an inactive account.")
+        response = self.client.post(f"/api/finance/journal-entries/{entry.pk}/post/", {}, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["detail"], "Cannot post a journal that uses an inactive account.")
+        self.assertNotIn("Traceback", str(response.data))
+        created = self.client.post(
+            "/api/finance/journal-entries/",
+            {
+                "date": "2026-06-01",
+                "description": "Uses inactive account",
+                "lines": [
+                    {"account": asset.pk, "debit": "5.00", "credit": "0.00"},
+                    {"account": revenue.pk, "debit": "0.00", "credit": "5.00"},
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(created.status_code, 400)
+        self.assertIn("Inactive accounts", str(created.data))
+        self.assertNotIn("Traceback", str(created.data))
+
+    def test_reversal_of_a_journal_that_is_still_posted_cannot_be_posted(self):
+        _, _, entry, _, _ = self.draft_pair("REL")
+        entry.post()
+        reversal = JournalEntry.objects.create(
+            date=entry.date,
+            description="Early reversal",
+            reverses=entry,
+        )
+        JournalLine.objects.create(entry=reversal, account=Account.objects.get(code="REL-CASH"), credit=Decimal("15.00"))
+        JournalLine.objects.create(entry=reversal, account=Account.objects.get(code="REL-REV"), debit=Decimal("15.00"))
+        with self.assertRaises(ModelValidationError) as raised:
+            reversal.post()
+        self.assertEqual(
+            raised.exception.messages[0],
+            "A reversal can only be posted against a voided journal.",
+        )
+        reversal.refresh_from_db()
+        self.assertEqual(reversal.status, JournalEntry.Status.DRAFT)
+
+    def test_database_trigger_blocks_raw_sql_bypasses(self):
+        asset, _, entry, debit, _ = self.draft_pair("SQL")
+        entry.post()
+        with self.assertRaises(DatabaseError) as inserted:
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        '''
+                        INSERT INTO "Finance_journalline"
+                            (entry_id, account_id, description, debit, credit)
+                        VALUES (%s, %s, %s, %s, %s)
+                        ''',
+                        [entry.pk, asset.pk, "raw", "1.00", "0.00"],
+                    )
+        self.assertIn("cannot be changed", str(inserted.exception))
+        with self.assertRaises(DatabaseError) as updated:
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        'UPDATE "Finance_journalline" SET debit = %s WHERE id = %s',
+                        ["99.00", debit.pk],
+                    )
+        self.assertIn("cannot be changed", str(updated.exception))
+        unbalanced = JournalEntry.objects.create(
+            date=date(2026, 6, 1),
+            description="Raw unbalanced",
+            status=JournalEntry.Status.DRAFT,
+        )
+        JournalLine.objects.create(entry=unbalanced, account=asset, debit=Decimal("3.00"))
+        with self.assertRaises(DatabaseError) as posted:
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        'UPDATE "Finance_journalentry" SET status = %s, posted_at = %s WHERE id = %s',
+                        ["Posted", timezone.now(), unbalanced.pk],
+                    )
+        self.assertIn("at least 2 lines", str(posted.exception))
+        debit.refresh_from_db()
+        self.assertEqual(debit.debit, Decimal("15.00"))
+        self.assertEqual(entry.lines.count(), 2)
+        early = JournalEntry.objects.create(
+            date=entry.date,
+            description="Early raw reversal",
+            reverses=entry,
+            status=JournalEntry.Status.DRAFT,
+        )
+        JournalLine.objects.create(entry=early, account=asset, credit=Decimal("15.00"))
+        JournalLine.objects.create(
+            entry=early,
+            account=Account.objects.get(code="SQL-REV"),
+            debit=Decimal("15.00"),
+        )
+        with self.assertRaises(DatabaseError) as reversed_early:
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        'UPDATE "Finance_journalentry" SET status = %s, posted_at = %s WHERE id = %s',
+                        ["Posted", timezone.now(), early.pk],
+                    )
+        self.assertIn("voided journal", str(reversed_early.exception))
+        early.refresh_from_db()
+        self.assertEqual(early.status, JournalEntry.Status.DRAFT)
+
+    def test_unauthorized_staff_cannot_post(self):
+        _, _, entry, _, _ = self.draft_pair("STAFF")
+        staff = make_user()
+        staff.is_staff = True
+        staff.save(update_fields=["is_staff"])
+        client = APIClient()
+        client.force_authenticate(user=staff)
+        response = client.post(f"/api/finance/journal-entries/{entry.pk}/post/", {}, format="json")
+        self.assertEqual(response.status_code, 403)
+        entry.refresh_from_db()
+        self.assertEqual(entry.status, JournalEntry.Status.DRAFT)
+
+
+class FinanceConcurrentPostingTests(TransactionTestCase):
+    serialized_rollback = True
+
+    def test_concurrent_posts_allow_one_winner(self):
+        asset = Account.objects.create(code="RACE-CASH", name="Race Cash", account_type="Asset")
+        revenue = Account.objects.create(code="RACE-REV", name="Race Revenue", account_type="Revenue")
+        entry = JournalEntry.objects.create(
+            date=date(2026, 6, 3),
+            description="Race",
+            status=JournalEntry.Status.DRAFT,
+        )
+        JournalLine.objects.create(entry=entry, account=asset, debit=Decimal("10.00"))
+        JournalLine.objects.create(entry=entry, account=revenue, credit=Decimal("10.00"))
+        entry_id = entry.pk
+        barrier = threading.Barrier(2)
+        results = []
+        results_lock = threading.Lock()
+
+        def attempt():
+            try:
+                barrier.wait(timeout=10)
+                JournalEntry.objects.get(pk=entry_id).post()
+                with results_lock:
+                    results.append("posted")
+            except ModelValidationError as exc:
+                with results_lock:
+                    results.append(exc.messages[0])
+            finally:
+                connection.close()
+
+        threads = [threading.Thread(target=attempt), threading.Thread(target=attempt)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(results.count("posted"), 1)
+        self.assertIn("This entry has already been posted.", results)
+        saved = JournalEntry.objects.get(pk=entry_id)
+        self.assertEqual(saved.status, JournalEntry.Status.POSTED)
+        self.assertEqual(saved.lines.count(), 2)
+
+    def test_line_insert_waits_for_posting_and_is_rejected(self):
+        asset = Account.objects.create(code="WAIT-CASH", name="Wait Cash", account_type="Asset")
+        revenue = Account.objects.create(code="WAIT-REV", name="Wait Revenue", account_type="Revenue")
+        entry = JournalEntry.objects.create(
+            date=date(2026, 6, 4),
+            description="Wait",
+            status=JournalEntry.Status.DRAFT,
+        )
+        JournalLine.objects.create(entry=entry, account=asset, debit=Decimal("8.00"))
+        JournalLine.objects.create(entry=entry, account=revenue, credit=Decimal("8.00"))
+        entry_id = entry.pk
+        asset_id = asset.pk
+        locked = threading.Event()
+        outcome = {}
+
+        def hold_and_post():
+            try:
+                with transaction.atomic():
+                    JournalEntry.objects.select_for_update().get(pk=entry_id)
+                    locked.set()
+                    time.sleep(0.4)
+                    JournalEntry.objects.get(pk=entry_id).post()
+            finally:
+                connection.close()
+
+        def insert_line():
+            try:
+                if not locked.wait(timeout=10):
+                    outcome["result"] = "lock-not-held"
+                    return
+                try:
+                    JournalLine.objects.create(
+                        entry_id=entry_id,
+                        account_id=asset_id,
+                        debit=Decimal("1.00"),
+                        credit=Decimal("0.00"),
+                    )
+                    outcome["result"] = "inserted"
+                except (ModelValidationError, DatabaseError):
+                    outcome["result"] = "rejected"
+            finally:
+                connection.close()
+
+        poster = threading.Thread(target=hold_and_post)
+        inserter = threading.Thread(target=insert_line)
+        poster.start()
+        inserter.start()
+        poster.join(timeout=20)
+        inserter.join(timeout=20)
+        self.assertFalse(poster.is_alive())
+        self.assertFalse(inserter.is_alive())
+        self.assertEqual(outcome.get("result"), "rejected")
+        saved = JournalEntry.objects.get(pk=entry_id)
+        self.assertEqual(saved.status, JournalEntry.Status.POSTED)
+        self.assertEqual(saved.lines.count(), 2)
+
+
+class FinancePhase1BLifecycleIntegrityTests(TestCase):
+    def setUp(self):
+        self.user = grant(
+            make_user(),
+            "Finance.add_journalentry",
+            "Finance.post_journal",
+            "Finance.void_journal",
+            "Finance.view_journalentry",
+            "Finance.view_account",
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+        self.seq = 0
+
+    def pair(self, prefix="P1B"):
+        self.seq += 1
+        code = f"{prefix}{self.seq}"
+        asset = Account.objects.create(code=f"{code}-C", name=f"{code} Cash", account_type="Asset")
+        revenue = Account.objects.create(code=f"{code}-R", name=f"{code} Revenue", account_type="Revenue")
+        entry = JournalEntry.objects.create(
+            date=date(2026, 7, 1),
+            description=f"{code} entry",
+            status=JournalEntry.Status.DRAFT,
+        )
+        JournalLine.objects.create(entry=entry, account=asset, debit=Decimal("15.00"))
+        JournalLine.objects.create(entry=entry, account=revenue, credit=Decimal("15.00"))
+        return asset, revenue, entry
+
+    def blocked(self, action, match):
+        with self.assertRaises((ModelValidationError, DatabaseError, IntegrityError)) as raised:
+            with transaction.atomic():
+                action()
+        if match:
+            self.assertIn(match, str(raised.exception))
+
+    def _set_status(self, entry, status):
+        entry.refresh_from_db()
+        entry.status = status
+        entry.save()
+
+    def _bulk_status(self, entry, status, **extra):
+        entry.refresh_from_db()
+        entry.status = status
+        fields = ["status"]
+        for name, value in extra.items():
+            setattr(entry, name, value)
+            fields.append(name)
+        JournalEntry.objects.bulk_update([entry], fields)
+
+    def _sql_status(self, entry_id, status, posted_at=None):
+        with connection.cursor() as cursor:
+            if posted_at is None:
+                cursor.execute(
+                    'UPDATE "Finance_journalentry" SET status = %s WHERE id = %s',
+                    [status, entry_id],
+                )
+            else:
+                cursor.execute(
+                    'UPDATE "Finance_journalentry" SET status = %s, posted_at = %s WHERE id = %s',
+                    [status, posted_at, entry_id],
+                )
+
+    def _sql(self, statement, params):
+        with connection.cursor() as cursor:
+            cursor.execute(statement, params)
+
+    def test_invalid_status_transitions_are_blocked(self):
+        _, _, draft = self.pair("TR")
+        cases = [
+            ("save draft to void", lambda: self._set_status(draft, JournalEntry.Status.VOID), "Invalid journal status"),
+            (
+                "queryset draft to void",
+                lambda: JournalEntry.objects.filter(pk=draft.pk).update(status=JournalEntry.Status.VOID),
+                "Invalid journal status",
+            ),
+            (
+                "bulk draft to void",
+                lambda: self._bulk_status(draft, JournalEntry.Status.VOID),
+                "Invalid journal status",
+            ),
+            (
+                "sql draft to void",
+                lambda: self._sql_status(draft.pk, "Void"),
+                "Invalid journal status",
+            ),
+        ]
+        for name, action, match in cases:
+            with self.subTest(name=name):
+                draft.refresh_from_db()
+                self.blocked(action, match)
+                draft.refresh_from_db()
+                self.assertEqual(draft.status, JournalEntry.Status.DRAFT)
+
+        draft.post()
+        posted = JournalEntry.objects.get(pk=draft.pk)
+        posted_cases = [
+            ("save posted to draft", lambda: self._set_status(posted, JournalEntry.Status.DRAFT), "Invalid journal status"),
+            (
+                "queryset posted to draft",
+                lambda: JournalEntry.objects.filter(pk=posted.pk).update(status=JournalEntry.Status.DRAFT),
+                "Invalid journal status",
+            ),
+            (
+                "bulk posted to draft",
+                lambda: self._bulk_status(posted, JournalEntry.Status.DRAFT),
+                "Invalid journal status",
+            ),
+            (
+                "sql posted to draft",
+                lambda: self._sql_status(posted.pk, "Draft"),
+                "Invalid journal status",
+            ),
+            (
+                "sql posted to pending",
+                lambda: self._sql_status(posted.pk, "Pending"),
+                "Invalid journal status",
+            ),
+        ]
+        for name, action, match in posted_cases:
+            with self.subTest(name=name):
+                posted.refresh_from_db()
+                self.blocked(action, match)
+                posted.refresh_from_db()
+                self.assertEqual(posted.status, JournalEntry.Status.POSTED)
+
+        voided = self.client.post(f"/api/finance/journal-entries/{posted.pk}/void/", {}, format="json")
+        self.assertEqual(voided.status_code, 200, getattr(voided, "data", None))
+        posted.refresh_from_db()
+        self.assertEqual(posted.status, JournalEntry.Status.VOID)
+        for name, action in (
+            ("save void to draft", lambda: self._set_status(posted, JournalEntry.Status.DRAFT)),
+            ("sql void to posted", lambda: self._sql_status(posted.pk, "Posted")),
+        ):
+            with self.subTest(name=name):
+                self.blocked(action, "Invalid journal status")
+                posted.refresh_from_db()
+                self.assertEqual(posted.status, JournalEntry.Status.VOID)
+
+    def test_posting_requires_timestamp_balance_lines_and_active_accounts(self):
+        asset, revenue, entry = self.pair("TS")
+        self.blocked(
+            lambda: JournalEntry.objects.filter(pk=entry.pk).update(status=JournalEntry.Status.POSTED),
+            "posting timestamp",
+        )
+        self.blocked(
+            lambda: self._sql_status(entry.pk, "Posted"),
+            "posting timestamp",
+        )
+        self.blocked(
+            lambda: self._bulk_status(entry, JournalEntry.Status.POSTED),
+            "posting timestamp",
+        )
+        entry.refresh_from_db()
+        self.assertEqual(entry.status, JournalEntry.Status.DRAFT)
+        self.assertIsNone(entry.posted_at)
+
+        unbalanced = JournalEntry.objects.create(
+            date=date(2026, 7, 1),
+            description="Unbalanced raw",
+            status=JournalEntry.Status.DRAFT,
+        )
+        JournalLine.objects.create(entry=unbalanced, account=asset, debit=Decimal("15.00"))
+        JournalLine.objects.create(entry=unbalanced, account=revenue, credit=Decimal("10.00"))
+        now = timezone.now()
+        self.blocked(
+            lambda: JournalEntry.objects.filter(pk=unbalanced.pk).update(
+                status=JournalEntry.Status.POSTED,
+                posted_at=now,
+            ),
+            "not balanced",
+        )
+        self.blocked(
+            lambda: self._sql_status(unbalanced.pk, "Posted", posted_at=now),
+            "not balanced",
+        )
+        unbalanced.refresh_from_db()
+        self.assertEqual(unbalanced.status, JournalEntry.Status.DRAFT)
+
+        short = JournalEntry.objects.create(
+            date=date(2026, 7, 1),
+            description="One line",
+            status=JournalEntry.Status.DRAFT,
+        )
+        JournalLine.objects.create(entry=short, account=asset, debit=Decimal("15.00"))
+        self.blocked(
+            lambda: self._sql_status(short.pk, "Posted", posted_at=now),
+            "at least 2 lines",
+        )
+
+        inactive = JournalEntry.objects.create(
+            date=date(2026, 7, 1),
+            description="Inactive account",
+            status=JournalEntry.Status.DRAFT,
+        )
+        JournalLine.objects.create(entry=inactive, account=asset, debit=Decimal("2.00"))
+        JournalLine.objects.create(entry=inactive, account=revenue, credit=Decimal("2.00"))
+        asset.is_active = False
+        asset.save(update_fields=["is_active"])
+        self.blocked(
+            lambda: self._sql_status(inactive.pk, "Posted", posted_at=now),
+            "inactive account",
+        )
+        asset.is_active = True
+        asset.save(update_fields=["is_active"])
+
+        entry.post()
+        entry.refresh_from_db()
+        self.assertEqual(entry.status, JournalEntry.Status.POSTED)
+        self.assertIsNotNone(entry.posted_at)
+        posted_at = entry.posted_at
+        self.blocked(
+            lambda: self._sql(
+                'UPDATE "Finance_journalentry" SET posted_at = NULL WHERE id = %s',
+                [entry.pk],
+            ),
+            "cannot be modified",
+        )
+        entry.refresh_from_db()
+        self.assertEqual(entry.posted_at, posted_at)
+
+    def test_invalid_duplicate_and_relationship_reversals(self):
+        asset, revenue, original = self.pair("RV")
+        original.post()
+        early = JournalEntry.objects.create(
+            date=original.date,
+            description="Early reversal",
+            reverses=original,
+        )
+        JournalLine.objects.create(entry=early, account=asset, credit=Decimal("15.00"))
+        JournalLine.objects.create(entry=early, account=revenue, debit=Decimal("15.00"))
+        now = timezone.now()
+        self.blocked(
+            lambda: JournalEntry.objects.filter(pk=early.pk).update(
+                status=JournalEntry.Status.POSTED,
+                posted_at=now,
+            ),
+            "voided journal",
+        )
+        self.blocked(
+            lambda: self._sql_status(early.pk, "Posted", posted_at=now),
+            "voided journal",
+        )
+        early.refresh_from_db()
+        self.assertEqual(early.status, JournalEntry.Status.DRAFT)
+
+        self.blocked(
+            lambda: self._sql(
+                'UPDATE "Finance_journalentry" SET reverses_id = id WHERE id = %s',
+                [early.pk],
+            ),
+            "cannot reverse itself",
+        )
+
+        voided = self.client.post(f"/api/finance/journal-entries/{original.pk}/void/", {}, format="json")
+        self.assertEqual(voided.status_code, 400)
+        early.delete()
+        voided = self.client.post(f"/api/finance/journal-entries/{original.pk}/void/", {}, format="json")
+        self.assertEqual(voided.status_code, 200, getattr(voided, "data", None))
+        original.refresh_from_db()
+        reversal = JournalEntry.objects.get(reverses=original)
+        self.assertEqual(reversal.status, JournalEntry.Status.POSTED)
+
+        other = JournalEntry.objects.create(
+            date=original.date,
+            description="Other draft",
+            status=JournalEntry.Status.DRAFT,
+        )
+        JournalLine.objects.create(entry=other, account=asset, debit=Decimal("1.00"))
+        JournalLine.objects.create(entry=other, account=revenue, credit=Decimal("1.00"))
+        self.blocked(
+            lambda: JournalEntry.objects.create(
+                date=original.date,
+                description="Second reversal",
+                reverses=original,
+            ),
+            "",
+        )
+        self.assertEqual(JournalEntry.objects.filter(reverses=original).count(), 1)
+        self.blocked(
+            lambda: self._sql(
+                'UPDATE "Finance_journalentry" SET reverses_id = %s WHERE id = %s',
+                [other.pk, reversal.pk],
+            ),
+            "cannot be modified",
+        )
+        self.blocked(
+            lambda: self._sql(
+                'UPDATE "Finance_journalentry" SET reverses_id = NULL WHERE id = %s',
+                [reversal.pk],
+            ),
+            "cannot be modified",
+        )
+        reversal.refresh_from_db()
+        self.assertEqual(reversal.reverses_id, original.pk)
+        self.blocked(
+            lambda: JournalEntry.objects.filter(pk=reversal.pk).update(status=JournalEntry.Status.VOID),
+            "cannot be voided",
+        )
+        reversal.refresh_from_db()
+        self.assertEqual(reversal.status, JournalEntry.Status.POSTED)
+
+    def test_deletion_cannot_leave_inconsistent_history(self):
+        _, _, entry = self.pair("DEL")
+        debit = entry.lines.get(debit__gt=0)
+        entry.post()
+        self.blocked(lambda: entry.delete(), "cannot be deleted")
+        self.blocked(
+            lambda: JournalEntry.objects.filter(pk=entry.pk).delete(),
+            "cannot be deleted",
+        )
+        self.blocked(
+            lambda: self._sql('DELETE FROM "Finance_journalentry" WHERE id = %s', [entry.pk]),
+            "cannot be deleted",
+        )
+
+        JournalEntry.objects.filter(pk=entry.pk).update(status=JournalEntry.Status.VOID)
+        leftover = JournalEntry.objects.create(
+            date=date(2026, 7, 2),
+            description="Draft leftover",
+            reverses=entry,
+        )
+        self.blocked(
+            lambda: leftover.delete(),
+            "Cannot delete a reversal of a voided journal",
+        )
+        leftover.refresh_from_db()
+        self.assertEqual(leftover.reverses_id, entry.pk)
+
+        _, _, posted = self.pair("DELV")
+        posted.post()
+        voided = self.client.post(f"/api/finance/journal-entries/{posted.pk}/void/", {}, format="json")
+        self.assertEqual(voided.status_code, 200, getattr(voided, "data", None))
+        posted.refresh_from_db()
+        reversal = JournalEntry.objects.get(reverses=posted)
+        self.blocked(
+            lambda: JournalEntry.objects.get(pk=posted.pk).delete(),
+            "cannot be deleted",
+        )
+        self.blocked(
+            lambda: reversal.delete(),
+            "cannot be deleted",
+        )
+        self.blocked(
+            lambda: self._sql('DELETE FROM "Finance_journalentry" WHERE id = %s', [reversal.pk]),
+            "cannot be deleted",
+        )
+        self.blocked(
+            lambda: debit.delete(),
+            "cannot be changed",
+        )
+        self.assertEqual(JournalEntry.objects.filter(pk__in=[posted.pk, reversal.pk]).count(), 2)
+
+    def test_line_shape_and_legitimate_post_void(self):
+        asset, revenue, entry = self.pair("OK")
+        self.blocked(
+            lambda: self._sql(
+                '''
+                INSERT INTO "Finance_journalline"
+                    (entry_id, account_id, description, debit, credit)
+                VALUES (%s, %s, %s, %s, %s)
+                ''',
+                [entry.pk, asset.pk, "both", "1.00", "1.00"],
+            ),
+            "finance_journalline_debit_xor_credit",
+        )
+        posted = self.client.post(f"/api/finance/journal-entries/{entry.pk}/post/", {}, format="json")
+        self.assertEqual(posted.status_code, 200, getattr(posted, "data", None))
+        entry.refresh_from_db()
+        self.assertEqual(entry.status, JournalEntry.Status.POSTED)
+        self.assertIsNotNone(entry.posted_at)
+        voided = self.client.post(f"/api/finance/journal-entries/{entry.pk}/void/", {}, format="json")
+        self.assertEqual(voided.status_code, 200, getattr(voided, "data", None))
+        entry.refresh_from_db()
+        reversal = JournalEntry.objects.get(reverses=entry)
+        self.assertEqual(entry.status, JournalEntry.Status.VOID)
+        self.assertEqual(reversal.status, JournalEntry.Status.POSTED)
+        self.assertEqual(reversal.get_total_debits(), reversal.get_total_credits())
+        self.assertEqual(asset.balance, Decimal("0.00"))
+        self.assertEqual(revenue.balance, Decimal("0.00"))
+
+        pending = JournalEntry.objects.create(
+            date=date(2026, 7, 3),
+            description="Pending path",
+            status=JournalEntry.Status.DRAFT,
+        )
+        JournalLine.objects.create(entry=pending, account=asset, debit=Decimal("4.00"))
+        JournalLine.objects.create(entry=pending, account=revenue, credit=Decimal("4.00"))
+        JournalEntry.objects.filter(pk=pending.pk).update(status=JournalEntry.Status.PENDING)
+        pending.refresh_from_db()
+        self.assertEqual(pending.status, JournalEntry.Status.PENDING)
+        pending.post()
+        pending.refresh_from_db()
+        self.assertEqual(pending.status, JournalEntry.Status.POSTED)
+        self.assertIsNotNone(pending.posted_at)
+
+
+class FinanceVoidCommitIntegrityTests(TransactionTestCase):
+    serialized_rollback = True
+
+    def test_commit_rejects_void_without_reversal(self):
+        asset = Account.objects.create(code="CMT-CASH", name="Commit Cash", account_type="Asset")
+        revenue = Account.objects.create(code="CMT-REV", name="Commit Revenue", account_type="Revenue")
+        entry = JournalEntry.objects.create(
+            date=date(2026, 7, 4),
+            description="Commit void",
+            status=JournalEntry.Status.DRAFT,
+        )
+        JournalLine.objects.create(entry=entry, account=asset, debit=Decimal("9.00"))
+        JournalLine.objects.create(entry=entry, account=revenue, credit=Decimal("9.00"))
+        entry.post()
+        with self.assertRaises(DatabaseError) as raised:
+            with transaction.atomic():
+                JournalEntry.objects.filter(pk=entry.pk).update(status=JournalEntry.Status.VOID)
+        self.assertIn("must have a reversal", str(raised.exception))
+        entry.refresh_from_db()
+        self.assertEqual(entry.status, JournalEntry.Status.POSTED)
+        self.assertFalse(JournalEntry.objects.filter(reverses=entry).exists())
+
+    def test_legitimate_void_still_commits(self):
+        user = grant(make_user(), "Finance.post_journal", "Finance.void_journal")
+        client = APIClient()
+        client.force_authenticate(user=user)
+        asset = Account.objects.create(code="CMT2-CASH", name="Commit2 Cash", account_type="Asset")
+        revenue = Account.objects.create(code="CMT2-REV", name="Commit2 Revenue", account_type="Revenue")
+        entry = JournalEntry.objects.create(
+            date=date(2026, 7, 4),
+            description="Commit void ok",
+            status=JournalEntry.Status.DRAFT,
+        )
+        JournalLine.objects.create(entry=entry, account=asset, debit=Decimal("9.00"))
+        JournalLine.objects.create(entry=entry, account=revenue, credit=Decimal("9.00"))
+        posted = client.post(f"/api/finance/journal-entries/{entry.pk}/post/", {}, format="json")
+        self.assertEqual(posted.status_code, 200, getattr(posted, "data", None))
+        voided = client.post(f"/api/finance/journal-entries/{entry.pk}/void/", {}, format="json")
+        self.assertEqual(voided.status_code, 200, getattr(voided, "data", None))
+        entry.refresh_from_db()
+        reversal = JournalEntry.objects.get(reverses=entry)
+        self.assertEqual(entry.status, JournalEntry.Status.VOID)
+        self.assertEqual(reversal.status, JournalEntry.Status.POSTED)
+
+
+class AccountChartManagementTests(TestCase):
+    def setUp(self):
+        self.user = grant(
+            make_user(),
+            "Finance.view_account",
+            "Finance.add_account",
+            "Finance.change_account",
+            "Finance.delete_account",
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+
+    def account_codes(self, response):
+        self.assertEqual(response.status_code, 200, getattr(response, "data", None))
+        return [row["code"] for row in response.data["results"]]
+
+    def test_create_edit_keeps_identity_and_duplicate_code_is_rejected(self):
+        created = self.client.post(
+            "/api/finance/accounts/",
+            {
+                "code": "8100",
+                "name": "Consulting",
+                "account_type": "Revenue",
+                "description": "Advisory",
+            },
+            format="json",
+        )
+        self.assertEqual(created.status_code, 201, getattr(created, "data", None))
+        account_id = created.data["id"]
+        offset = Account.objects.create(code="8199", name="Offset", account_type="Expense")
+        entry = JournalEntry.objects.create(
+            date=date(2026, 6, 2),
+            description="Consulting invoice",
+            status=JournalEntry.Status.DRAFT,
+        )
+        debit = JournalLine.objects.create(entry=entry, account=offset, debit=Decimal("12.50"))
+        credit = JournalLine.objects.create(entry=entry, account_id=account_id, credit=Decimal("12.50"))
+        entry.post()
+        original_lines = line_rows(entry)
+
+        updated = self.client.put(
+            f"/api/finance/accounts/{account_id}/",
+            {
+                "code": "8100",
+                "name": "Consulting income",
+                "account_type": "Revenue",
+                "description": "Advisory fees",
+            },
+            format="json",
+        )
+        self.assertEqual(updated.status_code, 200, getattr(updated, "data", None))
+        self.assertEqual(updated.data["id"], account_id)
+        self.assertEqual(updated.data["code"], "8100")
+        self.assertEqual(updated.data["name"], "Consulting income")
+        account = Account.objects.get(pk=account_id)
+        self.assertEqual(account.name, "Consulting income")
+        self.assertTrue(account.is_active)
+        entry.refresh_from_db()
+        self.assertEqual(entry.status, JournalEntry.Status.POSTED)
+        self.assertEqual(line_rows(entry), original_lines)
+        self.assertEqual(JournalLine.objects.get(pk=credit.pk).account_id, account_id)
+        self.assertEqual(debit.account_id, offset.pk)
+
+        duplicate = self.client.post(
+            "/api/finance/accounts/",
+            {"code": "8100", "name": "Other", "account_type": "Expense"},
+            format="json",
+        )
+        self.assertEqual(duplicate.status_code, 400)
+        self.assertIn("code", duplicate.data)
+        self.assertEqual(Account.objects.filter(code="8100").count(), 1)
+
+    def test_permission_denied_does_not_change_accounts(self):
+        account = Account.objects.create(code="8200", name="Utilities", account_type="Expense")
+        viewer = grant(make_user(), "Finance.view_account")
+        client = APIClient()
+        client.force_authenticate(user=viewer)
+        before = Account.objects.count()
+
+        created = client.post(
+            "/api/finance/accounts/",
+            {"code": "8201", "name": "New", "account_type": "Asset"},
+            format="json",
+        )
+        edited = client.put(
+            f"/api/finance/accounts/{account.pk}/",
+            {"code": "8200", "name": "Changed", "account_type": "Expense"},
+            format="json",
+        )
+        deleted = client.delete(f"/api/finance/accounts/{account.pk}/")
+
+        self.assertEqual(created.status_code, 403)
+        self.assertEqual(edited.status_code, 403)
+        self.assertEqual(deleted.status_code, 403)
+        account.refresh_from_db()
+        self.assertEqual(account.name, "Utilities")
+        self.assertTrue(account.is_active)
+        self.assertEqual(Account.objects.count(), before)
+        self.assertFalse(Account.objects.filter(code="8201").exists())
+
+    def test_deactivated_account_with_posted_balance_stays_on_trial_balance(self):
+        asset = Account.objects.create(code="8300", name="Petty", account_type="Asset")
+        revenue = Account.objects.create(code="8301", name="Fees", account_type="Revenue")
+        unused = Account.objects.create(
+            code="8302", name="Unused", account_type="Expense", is_active=False
+        )
+        active_unused = Account.objects.create(code="8303", name="Idle", account_type="Asset")
+        entry = JournalEntry.objects.create(
+            date=date(2026, 6, 2),
+            description="Petty receipt",
+            status=JournalEntry.Status.DRAFT,
+        )
+        JournalLine.objects.create(entry=entry, account=asset, debit=Decimal("40.00"))
+        JournalLine.objects.create(entry=entry, account=revenue, credit=Decimal("40.00"))
+        entry.post()
+        original_lines = line_rows(entry)
+
+        deactivated = self.client.delete(f"/api/finance/accounts/{asset.pk}/")
+        self.assertEqual(deactivated.status_code, 200, getattr(deactivated, "data", None))
+        self.assertEqual(deactivated.data["detail"], "Account deactivated.")
+        asset.refresh_from_db()
+        self.assertFalse(asset.is_active)
+        self.assertTrue(Account.objects.filter(pk=asset.pk).exists())
+        self.assertEqual(asset.balance, Decimal("40.00"))
+        entry.refresh_from_db()
+        self.assertEqual(entry.status, JournalEntry.Status.POSTED)
+        self.assertEqual(line_rows(entry), original_lines)
+
+        listed = self.account_codes(self.client.get("/api/finance/accounts/"))
+        self.assertNotIn("8300", listed)
+        self.assertIn("8301", listed)
+
+        trial = self.client.get("/api/finance/trial-balance/")
+        self.assertEqual(trial.status_code, 200, getattr(trial, "data", None))
+        rows = {row["code"]: row for row in trial.data["accounts"]}
+        self.assertEqual(Decimal(rows["8300"]["debit"]), Decimal("40.00"))
+        self.assertEqual(Decimal(rows["8300"]["credit"]), Decimal("0.00"))
+        self.assertEqual(rows["8300"]["name"], "Petty")
+        self.assertEqual(rows["8300"]["account_type"], "Asset")
+        self.assertEqual(Decimal(rows["8301"]["credit"]), Decimal("40.00"))
+        self.assertNotIn("8302", rows)
+        self.assertNotIn(active_unused.code, rows)
+        self.assertTrue(trial.data["balanced"])
+        self.assertEqual(Decimal(trial.data["total_debit"]), Decimal("40.00"))
+        self.assertEqual(Decimal(trial.data["total_credit"]), Decimal("40.00"))
+
+        outside = self.client.get("/api/finance/trial-balance/", {"date_from": "2026-08-01"})
+        self.assertEqual(outside.status_code, 200, getattr(outside, "data", None))
+        self.assertNotIn("8300", [row["code"] for row in outside.data["accounts"]])
+        self.assertEqual(unused.journal_lines.count(), 0)
+

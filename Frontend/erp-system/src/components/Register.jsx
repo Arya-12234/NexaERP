@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { auth } from '../firebase';
-import { createUserWithEmailAndPassword, signOut } from 'firebase/auth';
+import { createUserWithEmailAndPassword, sendEmailVerification } from 'firebase/auth';
 import { useNavigate } from 'react-router-dom';
+import { endApiSession } from '../erpAuth';
 
 const Register = ({
   signedIn = false,
@@ -23,7 +24,12 @@ const Register = ({
     setError('');
     setSubmitting(true);
     try {
-      await createUserWithEmailAndPassword(auth, email.trim(), password);
+      const created = await createUserWithEmailAndPassword(auth, email.trim(), password);
+      try {
+        if (created && created.user) await sendEmailVerification(created.user);
+      } catch {
+        setError('The verification message could not be sent. Confirm it from the next screen when it arrives.');
+      }
       onRegistered();
     } catch (err) {
       setError(err.message);
@@ -35,7 +41,7 @@ const Register = ({
   const handleSignOut = async () => {
     setSigningOut(true);
     try {
-      await signOut(auth);
+      await endApiSession();
     } catch (err) {
       setError(err.message || 'Could not sign out.');
     } finally {

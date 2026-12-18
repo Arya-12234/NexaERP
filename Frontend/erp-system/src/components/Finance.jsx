@@ -552,6 +552,44 @@ const OverviewPanel = () => {
 };
 
 // ── GENERAL LEDGER ─────────────────────────────────────────────
+const ACCOUNT_TYPES = ['Asset', 'Liability', 'Equity', 'Revenue', 'Expense'];
+const EMPTY_ACCOUNT_FORM = { id: null, code: '', name: '', account_type: 'Asset', description: '' };
+
+function accountPayload(form) {
+  return {
+    code: form.code.trim(),
+    name: form.name.trim(),
+    account_type: form.account_type,
+    description: form.description.trim(),
+  };
+}
+
+function accountFailureText(error, fallback) {
+  const data = error && error.response && error.response.data;
+  if (!data) return fallback;
+  if (typeof data.detail === 'string' && data.detail) return data.detail;
+  if (data.code) return Array.isArray(data.code) ? data.code.join(' ') : String(data.code);
+  return fallback;
+}
+
+function accountList(data) {
+  if (Array.isArray(data)) return data;
+  if (data && Array.isArray(data.results)) return data.results;
+  return [];
+}
+
+const accountInputStyle = {
+  border: `1px solid ${T.border}`,
+  borderRadius: 8,
+  padding: '8px 12px',
+  fontSize: 12,
+  outline: 'none',
+  color: T.text,
+  width: '100%',
+  boxSizing: 'border-box',
+  background: '#fff',
+};
+
 const GLPanel = () => {
   const [accounts, setAccounts] = useState([]);
   const [entries, setEntries]   = useState([]);
@@ -559,17 +597,33 @@ const GLPanel = () => {
   const [form, setForm]         = useState({ desc: '', debit: '', credit: '', amount: '' });
   const [err, setErr]           = useState('');
   const [loading, setLoading]   = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [accountMode, setAccountMode] = useState(null);
+  const [accountForm, setAccountForm] = useState(EMPTY_ACCOUNT_FORM);
+  const [accountMessage, setAccountMessage] = useState(null);
+  const [accountBusy, setAccountBusy] = useState(false);
+  const [deactivateTarget, setDeactivateTarget] = useState(null);
+  const accountRequest = useRef(false);
 
-  useEffect(() => {
+  const refreshAccounts = async () => {
+    const accRes = await financeApi.getAccounts();
+    setAccounts(accountList(accRes.data));
+  };
+
+  const loadLedger = () => {
+    setLoading(true);
+    setLoadError('');
     Promise.all([financeApi.getAccounts(), financeApi.getJournalEntries()])
       .then(([accRes, jeRes]) => {
-        setAccounts(accRes.data.results || accRes.data);
-        setEntries(jeRes.data.results   || jeRes.data);
+        setAccounts(accountList(accRes.data));
+        setEntries(jeRes.data.results || jeRes.data);
       })
-      .catch(() => setErr('Failed to load GL data.'))
+      .catch(() => setLoadError('Failed to load general ledger data.'))
       .finally(() => setLoading(false));
-  }, []);
+  };
+
+  useEffect(() => { loadLedger(); }, []);
 
   const submit = async () => {
     if (!form.desc || !form.debit || !form.credit || !form.amount) return setErr('All fields required.');
@@ -598,6 +652,97 @@ const GLPanel = () => {
     } finally { setSubmitting(false); }
   };
 
+  const openCreateAccount = () => {
+    if (accountRequest.current) return;
+    setAccountMode('create');
+    setAccountForm(EMPTY_ACCOUNT_FORM);
+    setDeactivateTarget(null);
+    setAccountMessage(null);
+  };
+
+  const openEditAccount = (account) => {
+    if (accountRequest.current) return;
+    setAccountMode('edit');
+    setAccountForm({
+      id: account.id,
+      code: account.code || '',
+      name: account.name || '',
+      account_type: ACCOUNT_TYPES.includes(account.account_type) ? account.account_type : 'Asset',
+      description: account.description || '',
+    });
+    setDeactivateTarget(null);
+    setAccountMessage(null);
+  };
+
+  const saveAccount = async (event) => {
+    event.preventDefault();
+    if (accountRequest.current) return;
+    const payload = accountPayload(accountForm);
+    if (!payload.code) {
+      setAccountMessage({ kind: 'error', text: 'Account code is required.' });
+      return;
+    }
+    if (!payload.name) {
+      setAccountMessage({ kind: 'error', text: 'Account name is required.' });
+      return;
+    }
+    if (!ACCOUNT_TYPES.includes(payload.account_type)) {
+      setAccountMessage({ kind: 'error', text: 'Account type is required.' });
+      return;
+    }
+    accountRequest.current = true;
+    setAccountBusy(true);
+    setAccountMessage(null);
+    try {
+      if (accountMode === 'edit') {
+        await financeApi.updateAccount(accountForm.id, payload);
+        setAccountMessage({ kind: 'success', text: `Account ${payload.code} was updated.` });
+      } else {
+        await financeApi.createAccount(payload);
+        setAccountMessage({ kind: 'success', text: `Account ${payload.code} was added.` });
+      }
+      setAccountMode(null);
+      setAccountForm(EMPTY_ACCOUNT_FORM);
+      try {
+        await refreshAccounts();
+      } catch (refreshError) {
+        setAccountMessage({ kind: 'error', text: 'The account was saved, but the chart could not be refreshed.' });
+      }
+    } catch (error) {
+      setAccountMessage({ kind: 'error', text: accountFailureText(error, 'The account could not be saved.') });
+    } finally {
+      accountRequest.current = false;
+      setAccountBusy(false);
+    }
+  };
+
+  const confirmDeactivate = async () => {
+    if (!deactivateTarget || accountRequest.current) return;
+    const target = deactivateTarget;
+    accountRequest.current = true;
+    setAccountBusy(true);
+    setAccountMessage(null);
+    try {
+      await financeApi.deleteAccount(target.id);
+      setDeactivateTarget(null);
+      if (accountForm.id === target.id) {
+        setAccountMode(null);
+        setAccountForm(EMPTY_ACCOUNT_FORM);
+      }
+      setAccountMessage({ kind: 'success', text: `Account ${target.code} was deactivated. Posted journals were kept.` });
+      try {
+        await refreshAccounts();
+      } catch (refreshError) {
+        setAccountMessage({ kind: 'error', text: 'The account was deactivated, but the chart could not be refreshed.' });
+      }
+    } catch (error) {
+      setAccountMessage({ kind: 'error', text: accountFailureText(error, 'The account could not be deactivated.') });
+    } finally {
+      accountRequest.current = false;
+      setAccountBusy(false);
+    }
+  };
+
   if (loading) return <Spin />;
 
   return (
@@ -623,8 +768,78 @@ const GLPanel = () => {
           </div>
         </Card>
       )}
-      <Card title="Chart of Accounts">
-        <Table headers={['Code', 'Account Name', 'Type', 'Balance']} rows={accounts.map(a => [<code style={{ fontSize: 11, color: T.muted }}>{a.code}</code>, a.name, <span style={{ ...pill(a.account_type === 'Asset' ? T.accent : a.account_type === 'Revenue' ? T.green : a.account_type === 'Expense' ? T.red : T.amber, a.account_type === 'Asset' ? T.accentDim : a.account_type === 'Revenue' ? T.greenDim : a.account_type === 'Expense' ? T.redDim : T.amberDim) }}>{a.account_type}</span>, <strong>{usd(Math.abs(a.balance || 0))}</strong>])} />
+      {loadError && (
+        <div style={{ background: T.card, borderRadius: 14, padding: '16px 20px' }}>
+          <p role="alert" style={{ margin: 0, color: T.red, fontSize: 13 }}>{loadError}</p>
+          <button type="button" onClick={loadLedger} style={{ marginTop: 10, background: T.accent, color: '#fff', border: 'none', borderRadius: 8, padding: '8px 14px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>Retry</button>
+        </div>
+      )}
+      <Card title="Chart of Accounts" subtitle="Active accounts">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 12 }}>
+          <p style={{ margin: 0, fontSize: 12, color: T.muted, flex: '1 1 220px' }}>
+            Deactivated accounts leave this list. Posted journals stay, and historical balances remain on the trial balance.
+          </p>
+          <button type="button" onClick={openCreateAccount} disabled={accountBusy}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, background: T.accent, color: '#fff', border: 'none', borderRadius: 8, padding: '8px 14px', fontSize: 12, fontWeight: 600, cursor: 'pointer', opacity: accountBusy ? 0.6 : 1 }}>
+            <PlusCircle size={14} /> Add Account
+          </button>
+        </div>
+        {accountMessage && (
+          <p role={accountMessage.kind === 'error' ? 'alert' : 'status'} style={{ margin: '0 0 12px', fontSize: 12, color: accountMessage.kind === 'error' ? T.red : T.green }}>
+            {accountMessage.text}
+          </p>
+        )}
+        {accountMode && (
+          <form onSubmit={saveAccount} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10, marginBottom: 14, padding: 12, background: T.bg, borderRadius: 10 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11, color: T.muted }}>
+              Account code
+              <input id="account-code" aria-label="Account code" value={accountForm.code} maxLength={20} onChange={e => setAccountForm({ ...accountForm, code: e.target.value })} style={accountInputStyle} />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11, color: T.muted }}>
+              Account name
+              <input id="account-name" aria-label="Account name" value={accountForm.name} maxLength={120} onChange={e => setAccountForm({ ...accountForm, name: e.target.value })} style={accountInputStyle} />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11, color: T.muted }}>
+              Account type
+              <select id="account-type" aria-label="Account type" value={accountForm.account_type} onChange={e => setAccountForm({ ...accountForm, account_type: e.target.value })} style={accountInputStyle}>
+                {ACCOUNT_TYPES.map(type => <option key={type} value={type}>{type}</option>)}
+              </select>
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11, color: T.muted, gridColumn: '1 / -1' }}>
+              Description
+              <input id="account-description" aria-label="Description" value={accountForm.description} onChange={e => setAccountForm({ ...accountForm, description: e.target.value })} placeholder="Optional" style={accountInputStyle} />
+            </label>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', gridColumn: '1 / -1' }}>
+              <button type="submit" disabled={accountBusy} style={{ background: T.accent, color: '#fff', border: 'none', borderRadius: 8, padding: '8px 16px', fontSize: 12, fontWeight: 600, cursor: 'pointer', opacity: accountBusy ? 0.6 : 1 }}>
+                {accountBusy ? 'Saving…' : accountMode === 'edit' ? 'Save account' : 'Create account'}
+              </button>
+              <button type="button" onClick={() => { setAccountMode(null); setAccountForm(EMPTY_ACCOUNT_FORM); }} disabled={accountBusy} style={{ background: T.border, color: T.text, border: 'none', borderRadius: 8, padding: '8px 16px', fontSize: 12, cursor: 'pointer' }}>Cancel</button>
+            </div>
+          </form>
+        )}
+        {deactivateTarget && (
+          <div role="alertdialog" aria-label="Confirm deactivation" style={{ background: T.redDim, borderRadius: 10, padding: 12, marginBottom: 12 }}>
+            <p style={{ margin: 0, fontSize: 12, color: T.text, lineHeight: 1.5 }}>
+              Deactivate {deactivateTarget.code} — {deactivateTarget.name}? The account leaves the active chart. Posted journal lines stay on the account, and its historical balance remains on the trial balance.
+            </p>
+            <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+              <button type="button" onClick={confirmDeactivate} disabled={accountBusy} style={{ background: T.red, color: '#fff', border: 'none', borderRadius: 8, padding: '8px 14px', fontSize: 12, fontWeight: 600, cursor: 'pointer', opacity: accountBusy ? 0.6 : 1 }}>
+                {accountBusy ? 'Deactivating…' : 'Confirm deactivation'}
+              </button>
+              <button type="button" onClick={() => setDeactivateTarget(null)} disabled={accountBusy} style={{ background: T.border, color: T.text, border: 'none', borderRadius: 8, padding: '8px 14px', fontSize: 12, cursor: 'pointer' }}>Cancel</button>
+            </div>
+          </div>
+        )}
+        <Table headers={['Code', 'Account Name', 'Type', 'Balance', 'Actions']} rows={accounts.map(a => [
+          <code key={`${a.id}-code`} style={{ fontSize: 11, color: T.muted }}>{a.code}</code>,
+          a.name,
+          <span key={`${a.id}-type`} style={{ ...pill(a.account_type === 'Asset' ? T.accent : a.account_type === 'Revenue' ? T.green : a.account_type === 'Expense' ? T.red : T.amber, a.account_type === 'Asset' ? T.accentDim : a.account_type === 'Revenue' ? T.greenDim : a.account_type === 'Expense' ? T.redDim : T.amberDim) }}>{a.account_type}</span>,
+          <strong key={`${a.id}-balance`}>{usd(Math.abs(a.balance || 0))}</strong>,
+          <div key={`${a.id}-actions`} style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <button type="button" aria-label={`Edit ${a.code}`} onClick={() => openEditAccount(a)} disabled={accountBusy} style={{ background: T.blueDim, color: T.blue, border: 'none', borderRadius: 8, padding: '6px 10px', fontSize: 11, fontWeight: 600, cursor: 'pointer' }}>Edit</button>
+            <button type="button" aria-label={`Deactivate ${a.code}`} onClick={() => { if (!accountRequest.current) { setDeactivateTarget(a); setAccountMessage(null); } }} disabled={accountBusy} style={{ background: T.redDim, color: T.red, border: 'none', borderRadius: 8, padding: '6px 10px', fontSize: 11, fontWeight: 600, cursor: 'pointer' }}>Deactivate</button>
+          </div>,
+        ])} />
       </Card>
       <Card title="Journal Entries">
         <Table headers={['Reference', 'Date', 'Description', 'Source', 'Status']} rows={entries.map(e => [<code style={{ fontSize: 11 }}>{e.reference}</code>, e.date, e.description, <span style={{ ...pill(e.source === 'Manual' ? T.muted : T.blue, e.source === 'Manual' ? '#f1f5f9' : T.blueDim) }}>{e.source}</span>, <span style={{ ...pill(e.status === 'Posted' ? T.green : T.amber, e.status === 'Posted' ? T.greenDim : T.amberDim) }}>{e.status}</span>])} />

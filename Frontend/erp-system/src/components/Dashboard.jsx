@@ -1,19 +1,18 @@
 import React, { useState, useEffect } from 'react';
+import { NavLink } from 'react-router-dom';
 import {
-  LayoutDashboard, Package, ShoppingCart, CreditCard,
+  Home, LayoutDashboard, Package, ShoppingCart, CreditCard,
   BarChart2, HelpCircle, Settings, LogOut, Search,
   Bell, TrendingUp, AlertTriangle, DollarSign,
   FileText, RefreshCw, CheckCircle, Clock, Activity,
 } from 'lucide-react';
-import { auth } from '../firebase';
-import { signOut } from 'firebase/auth';
 import {
   BarChart, Bar, Cell, Tooltip, ResponsiveContainer,
   PieChart, Pie, CartesianGrid, XAxis, YAxis,
 } from 'recharts';
 import axios from 'axios';
 import { API_ROOT } from '../apiBase';
-import { attachAuth } from '../erpAuth';
+import { attachAuth, endApiSession, getAuthState, moduleIsVisible, reloadAccountPermissions, subscribeAuth } from '../erpAuth';
 import Finance   from './Finance';
 import Inventory from './Inventory';
 import Orders    from './Orders';
@@ -21,6 +20,7 @@ import Purchase  from './Purchase';
 import Reporting from './Reporting';
 import SupportPage from './Support';
 import SettingsPage from './Settings';
+import SubscriptionSummary from './SubscriptionSummary';
 
 // ── API ────────────────────────────────────────────────────────
 const api = axios.create({ baseURL: API_ROOT });
@@ -51,6 +51,24 @@ const C = {
 
 const usd = (n) => `KES ${Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 0 })}`;
 
+function navItemStyle(isActive) {
+  return {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 10,
+    padding: '10px 20px',
+    cursor: 'pointer',
+    fontSize: 13,
+    textDecoration: 'none',
+    whiteSpace: 'nowrap',
+    transition: 'all .15s',
+    fontWeight: isActive ? 600 : 400,
+    color: isActive ? '#fff' : C.muted,
+    background: isActive ? 'rgba(47,184,160,.15)' : 'transparent',
+    borderLeft: isActive ? `3px solid ${C.accent}` : '3px solid transparent',
+  };
+}
+
 const navItems = [
   { id:'dashboard', icon:<LayoutDashboard size={18}/>, label:'Dashboard' },
   { id:'finance',   icon:<DollarSign size={18}/>,      label:'Finance'   },
@@ -66,14 +84,41 @@ const navItems = [
 const Dashboard = ({ userEmail }) => {
   const [active, setActive]       = useState('dashboard');
   const [notifCount, setNotifCount] = useState(0);
-  const handleLogout = () => signOut(auth);
+  const [permissions, setPermissions] = useState(() => getAuthState().permissions);
+  const handleLogout = () => { void endApiSession(); };
+  const visibleNav = navItems.filter(({ id }) => moduleIsVisible(id, permissions));
+
+  useEffect(() => subscribeAuth((state) => {
+    if (state.authState === 'ready' || state.authState === 'signed-out') {
+      setPermissions(state.permissions);
+    }
+  }), []);
+
+  useEffect(() => {
+    if (!moduleIsVisible(active, permissions)) setActive('dashboard');
+  }, [active, permissions]);
 
   return (
-    <div style={{ display:'flex', height:'100vh', fontFamily:"'DM Sans',sans-serif", background:C.bg, overflow:'hidden' }}>
+    <div className="erp-shell">
       <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet"/>
+      <style>{`
+        .erp-shell { display:flex; height:100vh; overflow:hidden; font-family:'DM Sans',sans-serif; background:${C.bg}; }
+        .erp-sidebar { width:210px; background:${C.sidebar}; display:flex; flex-direction:column; padding:24px 0; flex-shrink:0; box-shadow:2px 0 12px rgba(0,0,0,.15); }
+        .erp-nav { flex:1; overflow-y:auto; }
+        .erp-main { flex:1; display:flex; flex-direction:column; overflow:hidden; min-width:0; }
+        .erp-header { height:58px; background:${C.card}; border-bottom:1px solid ${C.border}; display:flex; align-items:center; justify-content:space-between; padding:0 28px; flex-shrink:0; gap:12px; }
+        .erp-content { flex:1; overflow-y:auto; padding:24px; }
+        @media (max-width: 800px) {
+          .erp-shell { flex-direction:column; height:100dvh; }
+          .erp-sidebar { width:100%; padding:12px 0 0; box-shadow:none; }
+          .erp-nav { display:flex; flex:none; overflow-x:auto; overflow-y:hidden; }
+          .erp-header { height:auto; min-height:58px; padding:10px 16px; flex-wrap:wrap; }
+          .erp-content { padding:16px; }
+        }
+      `}</style>
 
       {/* Sidebar */}
-      <aside style={{ width:210, background:C.sidebar, display:'flex', flexDirection:'column', padding:'24px 0', flexShrink:0, boxShadow:'2px 0 12px rgba(0,0,0,.15)' }}>
+      <aside className="erp-sidebar">
         {/* Brand */}
         <div style={{ padding:'0 20px 20px', borderBottom:`1px solid rgba(255,255,255,.07)`, marginBottom:8 }}>
           <div style={{ display:'flex', alignItems:'center', gap:10 }}>
@@ -91,21 +136,20 @@ const Dashboard = ({ userEmail }) => {
             {userEmail?.charAt(0).toUpperCase()}
           </div>
           <div style={{ overflow:'hidden' }}>
-            <p style={{ color:'#fff', fontWeight:600, fontSize:12, margin:0 }}>Administrator</p>
+            <p style={{ color:'#fff', fontWeight:600, fontSize:12, margin:0 }}>Signed in</p>
             <p style={{ color:C.muted, fontSize:10, margin:0, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap', maxWidth:120 }}>{userEmail}</p>
           </div>
         </div>
 
         {/* Nav links */}
-        <nav style={{ flex:1 }}>
-          {navItems.map(({ id, icon, label }) => (
-            <div key={id} onClick={() => setActive(id)}
-              style={{ display:'flex', alignItems:'center', gap:10, padding:'10px 20px', cursor:'pointer', fontSize:13, transition:'all .15s',
-                fontWeight: active===id ? 600 : 400,
-                color:      active===id ? '#fff' : C.muted,
-                background: active===id ? 'rgba(47,184,160,.15)' : 'transparent',
-                borderLeft: active===id ? `3px solid ${C.accent}` : '3px solid transparent',
-              }}>
+        <nav className="erp-nav" aria-label="Application">
+          <NavLink to="/home" style={({ isActive }) => ({ ...navItemStyle(isActive), color: isActive ? C.accent : C.muted })}>
+            <Home size={18} aria-hidden="true" />
+            Home
+          </NavLink>
+          {visibleNav.map(({ id, icon, label }) => (
+            <div key={id} className="erp-item" onClick={() => setActive(id)}
+              style={navItemStyle(active===id)}>
               <span style={{ color: active===id ? C.accent : 'inherit' }}>{icon}</span>
               {label}
               {id === 'support' && notifCount > 0 && (
@@ -114,6 +158,15 @@ const Dashboard = ({ userEmail }) => {
             </div>
           ))}
         </nav>
+        {permissions == null && (
+          <button
+            type="button"
+            onClick={() => { void reloadAccountPermissions(); }}
+            style={{ margin:'8px 16px', background:'transparent', color:C.accent, border:`1px solid ${C.accent}`, borderRadius:8, padding:'8px 10px', fontSize:11, cursor:'pointer' }}
+          >
+            Load permissions again
+          </button>
+        )}
 
         <div onClick={handleLogout}
           style={{ display:'flex', alignItems:'center', gap:10, padding:'12px 20px', cursor:'pointer', color:'#e05c5c', fontSize:13, borderTop:`1px solid rgba(255,255,255,.07)` }}>
@@ -122,8 +175,8 @@ const Dashboard = ({ userEmail }) => {
       </aside>
 
       {/* Main area */}
-      <main style={{ flex:1, display:'flex', flexDirection:'column', overflow:'hidden' }}>
-        <header style={{ height:58, background:C.card, borderBottom:`1px solid ${C.border}`, display:'flex', alignItems:'center', justifyContent:'space-between', padding:'0 28px', flexShrink:0 }}>
+      <main className="erp-main">
+        <header className="erp-header">
           <h2 style={{ margin:0, fontSize:16, fontWeight:700, color:C.text }}>
             {navItems.find(n => n.id === active)?.label || 'Dashboard'}
           </h2>
@@ -144,7 +197,7 @@ const Dashboard = ({ userEmail }) => {
           </div>
         </header>
 
-        <div style={{ flex:1, overflowY:'auto', padding:24 }}>
+        <div className="erp-content">
           {active === 'dashboard' && <DashboardOverview onNavigate={setActive} onNotif={setNotifCount} />}
           {active === 'finance'   && <Finance />}
           {active === 'inventory' && <Inventory />}
@@ -244,6 +297,8 @@ const DashboardOverview = ({ onNavigate, onNotif }) => {
           <RefreshCw size={12} color={C.accent}/> Refresh
         </button>
       </div>
+
+      <SubscriptionSummary />
 
       {/* Primary KPIs */}
       <div style={{ display:'grid', gridTemplateColumns:'repeat(4,1fr)', gap:14 }}>

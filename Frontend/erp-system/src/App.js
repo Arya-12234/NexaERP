@@ -1,8 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
 import { auth } from './firebase';
 import { onAuthStateChanged } from 'firebase/auth';
-import { retryFirebaseSession, subscribeAuth, syncFirebaseUser } from './erpAuth';
+import { getAuthState, retryFirebaseSession, subscribeAuth, syncFirebaseUser } from './erpAuth';
 import Login     from './components/Login';
 import Register  from './components/Register';
 import Dashboard from './components/Dashboard';
@@ -35,7 +35,43 @@ function Waiting({ label }) {
   );
 }
 
-function SessionFailed({ onRetry }) {
+const ACCOUNT_COPY = {
+  pending_email_verification: {
+    title: 'Email verification is required',
+    fallback: 'Email verification is required before this account can be activated.',
+  },
+  pending_approval: {
+    title: 'Administrator approval is required',
+    fallback: 'Administrator approval is required before this account can be used.',
+  },
+  inactive: {
+    title: 'This account is deactivated',
+    fallback: 'This account is deactivated.',
+  },
+  identity_conflict: {
+    title: 'This sign-in does not match an existing account',
+    fallback: 'This sign-in does not match an existing account.',
+  },
+  verification_unavailable: {
+    title: 'Authentication service is unavailable',
+    fallback: 'Firebase could not be reached to verify this sign-in. The dashboard stays closed.',
+  },
+  sign_in_failed: {
+    title: 'Sign-in did not finish',
+    fallback: 'Firebase accepted the account, but the application session was not created. The dashboard stays closed until that succeeds.',
+  },
+};
+
+function accountMessage(status) {
+  const copy = ACCOUNT_COPY[status] || ACCOUNT_COPY.sign_in_failed;
+  return copy.fallback;
+}
+
+function SessionFailed({ status, onRetry }) {
+  const copy = ACCOUNT_COPY[status] || ACCOUNT_COPY.sign_in_failed;
+  const retryLabel = status === 'pending_email_verification'
+    ? 'I have verified my email'
+    : 'Try again';
   return (
     <div style={{
       minHeight: '100vh',
@@ -50,10 +86,10 @@ function SessionFailed({ onRetry }) {
       textAlign: 'center',
     }}>
       <p style={{ margin: 0, fontSize: 18, fontWeight: 700, color: '#1a2e35' }}>
-        Sign-in did not finish
+        {copy.title}
       </p>
       <p style={{ margin: 0, maxWidth: 420, fontSize: 14, color: '#7a9199' }}>
-        Firebase accepted the account, but the application session was not created. The dashboard stays closed until that succeeds.
+        {accountMessage(status)}
       </p>
       <button
         type="button"
@@ -69,7 +105,7 @@ function SessionFailed({ onRetry }) {
           cursor: 'pointer',
         }}
       >
-        Try again
+        {retryLabel}
       </button>
     </div>
   );
@@ -79,21 +115,30 @@ function App() {
   const [user, setUser] = useState(null);
   const [phase, setPhase] = useState('checking');
   const [accountCreated, setAccountCreated] = useState(false);
+  const [accountHold, setAccountHold] = useState({ status: 'sign_in_failed', detail: '' });
+  const sessionGeneration = useRef(0);
+
+  const rememberFailure = (state) => {
+    setAccountHold({
+      status: state.accountStatus || 'sign_in_failed',
+      detail: state.accountDetail || '',
+    });
+    setPhase('failed');
+  };
 
   useEffect(() => {
     return subscribeAuth((state) => {
-      if (state.authState === 'failed') setPhase('failed');
+      if (state.authState === 'failed') rememberFailure(state);
       else if (state.authState === 'ready' && state.accessToken) setPhase('ready');
     });
   }, []);
 
   useEffect(() => {
     let settled = false;
-    let generation = 0;
     const timeout = setTimeout(() => {
       if (settled) return;
       console.warn('[NexaERP] Firebase auth timeout — proceeding as logged out.');
-      generation += 1;
+      sessionGeneration.current += 1;
       syncFirebaseUser(null);
       setUser(null);
       setAccountCreated(false);
@@ -105,22 +150,35 @@ function App() {
       (currentUser) => {
         settled = true;
         clearTimeout(timeout);
-        const ticket = ++generation;
+        const ticket = ++sessionGeneration.current;
         setUser(currentUser);
         if (!currentUser) {
+          syncFirebaseUser(null);
           setAccountCreated(false);
           setPhase('signed-out');
           return;
         }
         setPhase('checking');
         syncFirebaseUser(currentUser).then((token) => {
-          if (ticket !== generation) return;
-          setPhase(token ? 'ready' : 'failed');
+          if (ticket !== sessionGeneration.current) return;
+          const state = getAuthState();
+          if (
+            token &&
+            state.authState === 'ready' &&
+            state.accessToken &&
+            state.boundUid === currentUser.uid
+          ) {
+            setPhase('ready');
+            return;
+          }
+          if (ticket !== sessionGeneration.current) return;
+          rememberFailure(state);
         });
       },
       (error) => {
         settled = true;
         clearTimeout(timeout);
+        sessionGeneration.current += 1;
         syncFirebaseUser(null);
         setUser(null);
         setAccountCreated(false);
@@ -136,23 +194,47 @@ function App() {
   }, []);
 
   const retrySession = () => {
+    const ticket = sessionGeneration.current;
+    const uid = auth.currentUser && auth.currentUser.uid;
     setPhase('checking');
     retryFirebaseSession().then((token) => {
-      setPhase(token ? 'ready' : 'failed');
+      if (ticket !== sessionGeneration.current) return;
+      const state = getAuthState();
+      const currentUid = auth.currentUser && auth.currentUser.uid;
+      if (
+        token &&
+        uid &&
+        currentUid === uid &&
+        state.authState === 'ready' &&
+        state.boundUid === uid &&
+        state.accessToken
+      ) {
+        setPhase('ready');
+        return;
+      }
+      if (ticket !== sessionGeneration.current || currentUid !== uid) return;
+      rememberFailure(state);
     });
   };
 
-  if (phase === 'checking') {
-    const label = !user
-      ? 'Loading NexaERP...'
-      : accountCreated
-        ? 'Account created. Signing in...'
-        : 'Signing in...';
-    return <Waiting label={label} />;
+  const waitingLabel = !user
+    ? 'Loading NexaERP...'
+    : accountCreated
+      ? 'Account created. Signing in...'
+      : 'Signing in...';
+  const paymentPage = window.location.pathname === '/home';
+
+  if (phase === 'checking' && !paymentPage) {
+    return <Waiting label={waitingLabel} />;
   }
 
-  if (phase === 'failed') {
-    return <SessionFailed onRetry={retrySession} />;
+  if (phase === 'failed' && !paymentPage) {
+    return (
+      <SessionFailed
+        status={accountHold.status}
+        onRetry={retrySession}
+      />
+    );
   }
 
   return (
@@ -160,7 +242,7 @@ function App() {
       <Routes>
 
         {/* ── Public homepage — no login needed ── */}
-        <Route path="/home" element={<Home signedIn={phase === 'ready' && !!user} />} />
+        <Route path="/home" element={<Home signedIn={phase === 'ready' && !!user} sessionPending={phase === 'checking'} />} />
 
         {/* ── Protected ERP dashboard ── */}
         <Route

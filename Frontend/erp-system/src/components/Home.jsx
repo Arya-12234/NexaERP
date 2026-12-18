@@ -1,13 +1,79 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { signOut } from 'firebase/auth';
-import { auth } from '../firebase';
+import axios from 'axios';
+import { NavLink, useNavigate } from 'react-router-dom';
+import { Home as HomeIcon } from 'lucide-react';
+import { billingApi } from '../api';
+import { API_ROOT } from '../apiBase';
+import { chargeFor, displayMonthly, formatKes, paystackCheckoutUrl } from '../billingDisplay';
+import { endApiSession } from '../erpAuth';
+import BillingConfirmation from './BillingConfirmation';
+import HomeWalkthrough from './HomeWalkthrough';
+
+const CONTACT_INTERESTS = [
+  'Free Trial — Professional Plan',
+  'Starter Plan',
+  'Enterprise / Custom Quote',
+  'Product Demo',
+  'General Inquiry',
+];
+
+const EMPTY_CONTACT = {
+  first_name: '',
+  last_name: '',
+  email: '',
+  phone: '',
+  company: '',
+  interest: CONTACT_INTERESTS[0],
+  message: '',
+  company_website: '',
+};
+const CONTACT_SUCCESS = 'Your message was sent successfully. Thank you for contacting NexaERP!';
+const CONTACT_SUCCESS_VISIBLE_MS = 5000;
+const CONTACT_SUCCESS_FADE_MS = 400;
+
+function contactProblem(fields) {
+  const first = fields.first_name.trim();
+  const last = fields.last_name.trim();
+  const email = fields.email.trim();
+  const phone = fields.phone.trim();
+  const company = fields.company.trim();
+  const message = fields.message.trim();
+  if (fields.company_website.trim()) return 'Your message was not sent.';
+  if (!first) return 'Enter your first name.';
+  if (first.length > 80) return 'First name is too long.';
+  if (!last) return 'Enter your last name.';
+  if (last.length > 80) return 'Last name is too long.';
+  if (!email) return 'Enter your email address.';
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return 'Enter a valid email address.';
+  if (phone && (phone.length > 30 || !/^\+?[0-9][0-9\s().-]{6,}$/.test(phone))) {
+    return 'Enter a valid phone number or leave it blank.';
+  }
+  if (!company) return 'Enter your company.';
+  if (company.length > 120) return 'Company is too long.';
+  if (!CONTACT_INTERESTS.includes(fields.interest)) return 'Choose an interest from the list.';
+  if (!message) return 'Enter a message.';
+  if (message.length > 4000) return 'Message is too long.';
+  return '';
+}
+
+function contactFailure(error) {
+  const response = error && error.response;
+  const status = response && response.status;
+  const detail = response && response.data && response.data.detail;
+  const safe = typeof detail === 'string' && detail.trim() && detail.length <= 300 && !detail.includes('eyJ')
+    ? detail.trim()
+    : '';
+  if (status === 429) return 'Too many messages were sent from this network. Your message was not sent. Try again later.';
+  if (status === 400) return safe || 'Your message was not sent. Check the form and try again.';
+  if (status === 503) return safe || 'Your message was not sent. Email delivery is unavailable.';
+  return 'Your message was not sent. No delivery was confirmed.';
+}
 
 /**
  * Landing page rendered as a full React component at /home
  * All styles, scripts and HTML are self-contained here.
  */
-const Home = ({ signedIn = false }) => {
+const Home = ({ signedIn = false, sessionPending = false }) => {
   const navigate = useNavigate();
   const [signingOut, setSigningOut]   = useState(false);
   const [annual, setAnnual]           = useState(false);
@@ -15,8 +81,31 @@ const Home = ({ signedIn = false }) => {
   const [selectedRating, setRating]   = useState(0);
   const [showPayModal, setPayModal]   = useState(false);
   const [currentPlan, setCurrentPlan] = useState('professional');
+  const [payBusy, setPayBusy]         = useState(false);
+  const [payError, setPayError]       = useState('');
   const [reviewSuccess, setReviewSuccess] = useState(false);
+  const [reviewFormOpen, setReviewFormOpen] = useState(false);
+  const [openReview, setOpenReview] = useState(0);
+  const [contact, setContact] = useState(EMPTY_CONTACT);
+  const [contactError, setContactError] = useState('');
+  const [contactSuccess, setContactSuccess] = useState('');
+  const [contactFading, setContactFading] = useState(false);
+  const [contactBusy, setContactBusy] = useState(false);
+  const [hoveredContact, setHoveredContact] = useState('');
   const navRef = useRef(null);
+  const contactSending = useRef(false);
+  const contactNoticeTimer = useRef(null);
+
+  const clearContactNoticeTimer = () => {
+    if (contactNoticeTimer.current) {
+      clearTimeout(contactNoticeTimer.current);
+      contactNoticeTimer.current = null;
+    }
+  };
+
+  useEffect(() => () => {
+    if (contactNoticeTimer.current) clearTimeout(contactNoticeTimer.current);
+  }, []);
 
   // Scroll nav shadow
   useEffect(() => {
@@ -64,7 +153,7 @@ const Home = ({ signedIn = false }) => {
   const handleSignOut = async () => {
     setSigningOut(true);
     try {
-      await signOut(auth);
+      await endApiSession();
     } catch (err) {
       console.error('[NexaERP] Sign out failed:', err && err.code ? err.code : 'unknown');
     } finally {
@@ -74,7 +163,39 @@ const Home = ({ signedIn = false }) => {
 
   const initPayment = (plan) => {
     setCurrentPlan(plan);
+    setPayError('');
     setPayModal(true);
+  };
+
+  const startCheckout = async () => {
+    if (!signedIn) {
+      navigate('/login');
+      return;
+    }
+    const interval = annual ? 'annual' : 'monthly';
+    const expected = chargeFor(currentPlan, interval);
+    setPayError('');
+    setPayBusy(true);
+    try {
+      const response = await billingApi.startCheckout({ plan: currentPlan, interval });
+      const data = response.data || {};
+      const destination = paystackCheckoutUrl(data.authorization_url);
+      if (!destination || data.currency !== 'KES' || Number(data.amount_kes) !== expected) {
+        setPayError('The payment amount could not be confirmed. Paystack was not opened.');
+        return;
+      }
+      window.location.assign(destination);
+    } catch (error) {
+      const status = error && error.response && error.response.status;
+      const detail = error && error.response && error.response.data && error.response.data.detail;
+      if ((status === 400 || status === 403 || status === 503) && typeof detail === 'string') {
+        setPayError(detail);
+      } else {
+        setPayError('Checkout did not start. No payment was verified.');
+      }
+    } finally {
+      setPayBusy(false);
+    }
   };
 
   const submitReview = (e) => {
@@ -91,9 +212,70 @@ const Home = ({ signedIn = false }) => {
     setTimeout(() => setReviewSuccess(false), 6000);
   };
 
-  const submitContact = (e) => {
-    // Online delivery is not configured. Do not read, send, or store the fields.
-    e.preventDefault();
+  useEffect(() => {
+    if (!reviewFormOpen) return undefined;
+    const onKey = (event) => {
+      if (event.key === 'Escape') setReviewFormOpen(false);
+    };
+    document.addEventListener('keydown', onKey);
+    const field = document.getElementById('rv-name');
+    if (field) field.focus();
+    return () => document.removeEventListener('keydown', onKey);
+  }, [reviewFormOpen]);
+
+  const updateContact = (event) => {
+    const { name, value } = event.target;
+    setContact((current) => ({ ...current, [name]: value }));
+  };
+
+  const submitContact = async (event) => {
+    event.preventDefault();
+    if (contactSending.current) return;
+    const problem = contactProblem(contact);
+    if (problem) {
+      setContactSuccess('');
+      setContactFading(false);
+      setContactError(problem);
+      return;
+    }
+    contactSending.current = true;
+    setContactBusy(true);
+    setContactError('');
+    setContactSuccess('');
+    setContactFading(false);
+    clearContactNoticeTimer();
+    try {
+      const response = await axios.post(`${API_ROOT}/contact/`, {
+        first_name: contact.first_name.trim(),
+        last_name: contact.last_name.trim(),
+        email: contact.email.trim(),
+        phone: contact.phone.trim(),
+        company: contact.company.trim(),
+        interest: contact.interest,
+        message: contact.message.trim(),
+        company_website: contact.company_website,
+      }, { timeout: 15000 });
+      if (!response || response.status !== 200 || !response.data || response.data.status !== 'sent') {
+        setContactError('Your message was not sent. No delivery was confirmed.');
+        return;
+      }
+      setContact(EMPTY_CONTACT);
+      setContactSuccess(CONTACT_SUCCESS);
+      setContactFading(false);
+      contactNoticeTimer.current = setTimeout(() => {
+        setContactFading(true);
+        contactNoticeTimer.current = setTimeout(() => {
+          setContactSuccess('');
+          setContactFading(false);
+          contactNoticeTimer.current = null;
+        }, CONTACT_SUCCESS_FADE_MS);
+      }, CONTACT_SUCCESS_VISIBLE_MS);
+    } catch (error) {
+      setContactError(contactFailure(error));
+    } finally {
+      contactSending.current = false;
+      setContactBusy(false);
+    }
   };
 
   // ── Styles ─────────────────────────────────────────────────────
@@ -102,7 +284,7 @@ const Home = ({ signedIn = false }) => {
     nav: { position: 'fixed', top: 0, left: 0, right: 0, zIndex: 200, display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 5vw', height: 70, background: 'rgba(250,247,242,.92)', backdropFilter: 'blur(20px)', borderBottom: '1px solid rgba(229,221,213,.6)', transition: 'box-shadow .3s' },
     brand: { display: 'flex', alignItems: 'center', gap: 10, fontWeight: 800, fontSize: 20 },
     brandMark: { width: 38, height: 38, borderRadius: 10, background: '#1a6b5a', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff', fontSize: 18, fontWeight: 800 },
-    navLinks: { display: 'flex', gap: 28, listStyle: 'none' },
+    navLinks: { display: 'flex', gap: 20, listStyle: 'none', flexWrap: 'wrap', justifyContent: 'flex-end' },
     navLink: { fontSize: 14, fontWeight: 500, color: '#6b5f57', cursor: 'pointer', transition: 'color .2s' },
     btnPill: { fontFamily: 'inherit', fontSize: 14, fontWeight: 600, color: '#fff', background: '#1a6b5a', border: 'none', cursor: 'pointer', padding: '10px 22px', borderRadius: 100, transition: 'background .2s' },
     btnText: { background: 'none', border: 'none', fontFamily: 'inherit', fontSize: 14, fontWeight: 600, color: '#6b5f57', cursor: 'pointer' },
@@ -141,9 +323,9 @@ const Home = ({ signedIn = false }) => {
   ];
 
   const TESTIMONIALS = [
-    { photo: 'https://images.unsplash.com/photo-1531746020798-e6953c6e8e04?w=120&h=120&fit=crop&crop=face', name: 'Amina Wanjiku',  role: 'Finance Director, Naivas Distributors', stars: 5, quote: '"NexaERP replaced three systems we were using. Payroll used to take two full days — now it\'s done in under an hour, and KRA compliance is automatic."' },
-    { photo: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=120&h=120&fit=crop&crop=face', name: 'Daniel Omondi',  role: 'Operations Manager, Delta Supplies Ltd', stars: 5, quote: '"Real-time stock levels across Nairobi, Mombasa, and Kisumu simultaneously. FIFO costing is exactly what our FMCG business needed."' },
-    { photo: 'https://images.unsplash.com/photo-1573497019940-1c28c88b4f3e?w=120&h=120&fit=crop&crop=face', name: 'Fatuma Hassan',  role: 'CEO, HorizonTech Kenya',                stars: 5, quote: '"The purchase requisition workflow transformed procurement. No more WhatsApp approvals — everything is tracked, audited, and within budget."' },
+    { photo: 'https://images.unsplash.com/photo-1531746020798-e6953c6e8e04?w=120&h=120&fit=crop&crop=face', name: 'Amina Wanjiku',  role: 'Finance Director, Naivas Distributors', stars: 5, excerpt: 'NexaERP replaced three systems we were using.', quote: '"NexaERP replaced three systems we were using. Payroll used to take two full days — now it\'s done in under an hour, and KRA compliance is automatic."' },
+    { photo: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=120&h=120&fit=crop&crop=face', name: 'Daniel Omondi',  role: 'Operations Manager, Delta Supplies Ltd', stars: 5, excerpt: 'Real-time stock levels across Nairobi, Mombasa, and Kisumu.', quote: '"Real-time stock levels across Nairobi, Mombasa, and Kisumu simultaneously. FIFO costing is exactly what our FMCG business needed."' },
+    { photo: 'https://images.unsplash.com/photo-1573497019940-1c28c88b4f3e?w=120&h=120&fit=crop&crop=face', name: 'Fatuma Hassan',  role: 'CEO, HorizonTech Kenya',                stars: 5, excerpt: 'The purchase requisition workflow transformed procurement.', quote: '"The purchase requisition workflow transformed procurement. No more WhatsApp approvals — everything is tracked, audited, and within budget."' },
   ];
 
   return (
@@ -151,19 +333,45 @@ const Home = ({ signedIn = false }) => {
       <div style={S.page}>
 
         {/* ── NAV ─────────────────────────────────────────────── */}
-        <nav ref={navRef} style={S.nav}>
+        <nav ref={navRef} className="home-nav" style={S.nav}>
           <div style={S.brand}>
             <div style={S.brandMark}>N</div>
             NexaERP
           </div>
-          <ul style={S.navLinks}>
-            {['features','modules','pricing','testimonials','contact'].map(id => (
-              <li key={id} style={S.navLink} onClick={() => scrollTo(id)}>
-                {id.charAt(0).toUpperCase() + id.slice(1)}
+          <ul className="home-nav-links" style={S.navLinks}>
+            {[
+              { id: 'features', label: 'Features' },
+              { id: 'modules', label: 'Modules' },
+              { id: 'how-it-works', label: 'How it works' },
+              { id: 'pricing', label: 'Pricing' },
+              { id: 'testimonials', label: 'Testimonials' },
+              { id: 'contact', label: 'Contact' },
+            ].map((item) => (
+              <li key={item.id} style={S.navLink} onClick={() => scrollTo(item.id)}>
+                {item.label}
               </li>
             ))}
           </ul>
-          <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+          <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+            {signedIn && (
+              <NavLink
+                to="/home"
+                style={({ isActive }) => ({
+                  ...S.btnText,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  textDecoration: 'none',
+                  borderRadius: 100,
+                  padding: '8px 12px',
+                  color: isActive ? T.green : T.ink3,
+                  background: isActive ? T.greenLt : 'transparent',
+                })}
+              >
+                <HomeIcon size={16} aria-hidden="true" />
+                Home
+              </NavLink>
+            )}
             <button type="button" style={S.btnText} onClick={() => navigate('/login')}>Sign in</button>
             <button type="button" style={S.btnText} onClick={() => navigate('/register')}>Create Account</button>
             {signedIn && (
@@ -175,8 +383,10 @@ const Home = ({ signedIn = false }) => {
           </div>
         </nav>
 
+        <BillingConfirmation signedIn={signedIn} sessionPending={sessionPending} />
+
         {/* ── HERO ────────────────────────────────────────────── */}
-        <section style={{ paddingTop: 140, paddingBottom: 80, paddingLeft: '5vw', paddingRight: '5vw', background: T.cream, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 60, alignItems: 'center', minHeight: '100vh', position: 'relative', overflow: 'hidden' }}>
+        <section className="home-hero" style={{ paddingTop: 155, paddingBottom: 80, paddingLeft: '5vw', paddingRight: '5vw', background: T.cream, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 60, alignItems: 'center', alignContent: 'start', minHeight: '100vh', position: 'relative', overflow: 'hidden' }}>
           <div>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, background: T.greenLt, color: T.green, borderRadius: 100, padding: '6px 14px', fontSize: 13, fontWeight: 600, marginBottom: 28 }}>
               <span style={{ width: 7, height: 7, borderRadius: '50%', background: T.green, animation: 'blink 2s infinite', display: 'inline-block' }} />
@@ -192,7 +402,7 @@ const Home = ({ signedIn = false }) => {
             </p>
             <div style={{ display: 'flex', gap: 14, marginBottom: 40 }}>
               <button style={{ ...btn('#fff', T.green), boxShadow: '0 4px 20px rgba(26,107,90,.3)' }} onClick={() => scrollTo('contact')}>Start Free 14-Day Trial</button>
-              <button style={{ ...btn(T.ink3, 'none'), border: `1.5px solid ${T.border}`, fontSize: 15 }} onClick={() => scrollTo('features')}>See how it works</button>
+              <button style={{ ...btn(T.ink3, 'none'), border: `1.5px solid ${T.border}`, fontSize: 15 }} onClick={() => scrollTo('how-it-works')}>See how it works</button>
             </div>
             {/* Social proof */}
             <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
@@ -292,30 +502,6 @@ const Home = ({ signedIn = false }) => {
           ))}
         </section>
 
-        {/* ── MODULES ─────────────────────────────────────────── */}
-        <section id="modules" style={{ padding: '96px 5vw', background: T.cream }}>
-          <div style={{ textAlign: 'center', marginBottom: 56 }}>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, letterSpacing: 1.5, textTransform: 'uppercase', color: T.green, marginBottom: 14 }}>
-              <span style={{ width: 18, height: 2, background: T.green, display: 'inline-block', borderRadius: 1 }} /> All Modules
-            </div>
-            <h2 style={{ fontFamily: "'Fraunces',serif", fontSize: 'clamp(28px,3.5vw,46px)', fontWeight: 700, color: T.ink, lineHeight: 1.12 }}>9 modules. <em style={{ fontStyle:'italic',fontWeight:300,color:T.ink3 }}>One subscription.</em></h2>
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 16 }}>
-            {MODULES.map((m, i) => (
-              <div key={i} className="reveal" style={{ ...card, transition: 'transform .2s, box-shadow .2s' }}
-                onMouseEnter={e => { e.currentTarget.style.transform = 'translateY(-3px)'; e.currentTarget.style.boxShadow = '0 8px 32px rgba(28,25,23,.08)'; }}
-                onMouseLeave={e => { e.currentTarget.style.transform = 'translateY(0)'; e.currentTarget.style.boxShadow = 'none'; }}>
-                <div style={{ fontSize: 28, marginBottom: 12 }}>{m.icon}</div>
-                <div style={{ fontFamily: "'Fraunces',serif", fontSize: 17, fontWeight: 700, color: T.ink, marginBottom: 6 }}>{m.name}</div>
-                <div style={{ fontSize: 13, color: T.ink3, lineHeight: 1.6, marginBottom: 14 }}>{m.desc}</div>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                  {m.tags.map(t => <span key={t} style={{ fontSize: 11, fontWeight: 600, color: T.green, background: T.greenLt, borderRadius: 100, padding: '3px 10px' }}>{t}</span>)}
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
-
         {/* ── STATS ───────────────────────────────────────────── */}
         <div style={{ background: T.warm, padding: '80px 5vw', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 72, alignItems: 'center' }}>
           <div style={{ borderRadius: 24, overflow: 'hidden', aspectRatio: '5/4' }}>
@@ -343,69 +529,6 @@ const Home = ({ signedIn = false }) => {
           </div>
         </div>
 
-        {/* ── TESTIMONIALS ────────────────────────────────────── */}
-        <section id="testimonials" style={{ background: T.ink, padding: '96px 5vw' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginBottom: 56 }}>
-            <div>
-              <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: 1.5, textTransform: 'uppercase', color: '#9ddbc8', marginBottom: 14, display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span style={{ width: 18, height: 2, background: '#9ddbc8', display: 'inline-block', borderRadius: 1 }} /> Customer Stories
-              </div>
-              <h2 style={{ fontFamily: "'Fraunces',serif", fontSize: 'clamp(28px,3.5vw,46px)', fontWeight: 700, color: '#fff', lineHeight: 1.12 }}>
-                Real people. <em style={{ fontStyle:'italic',fontWeight:300,color:'rgba(255,255,255,.5)' }}>Real results.</em>
-              </h2>
-            </div>
-            <button style={{ ...btn('#fff', 'rgba(255,255,255,.1)', '10px 22px'), fontSize: 14, flexShrink: 0 }} onClick={() => scrollTo('review-form')}>Leave a review →</button>
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 20, marginBottom: 48 }}>
-            {TESTIMONIALS.map((t, i) => (
-              <div key={i} className="reveal" style={{ background: 'rgba(255,255,255,.06)', borderRadius: 24, border: '1px solid rgba(255,255,255,.1)', padding: 28 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 20 }}>
-                  <img src={t.photo} alt={t.name} style={{ width: 56, height: 56, borderRadius: '50%', objectFit: 'cover', flexShrink: 0, border: '2px solid rgba(255,255,255,.15)' }} />
-                  <div>
-                    <div style={{ fontSize: 14, fontWeight: 700, color: '#fff' }}>{t.name}</div>
-                    <div style={{ fontSize: 12, color: 'rgba(255,255,255,.45)', marginTop: 1 }}>{t.role}</div>
-                    <div style={{ color: '#fbbf24', fontSize: 13, letterSpacing: 1, marginTop: 3 }}>{'★'.repeat(t.stars)}</div>
-                  </div>
-                </div>
-                <div style={{ fontFamily: "'Fraunces',serif", fontSize: 16, fontStyle: 'italic', fontWeight: 300, color: 'rgba(255,255,255,.85)', lineHeight: 1.7 }}>{t.quote}</div>
-              </div>
-            ))}
-          </div>
-
-          {/* Review form */}
-          <div id="review-form" style={{ background: 'rgba(255,255,255,.06)', border: '1px solid rgba(255,255,255,.1)', borderRadius: 20, padding: 36 }}>
-            <h3 style={{ fontFamily: "'Fraunces',serif", fontSize: 24, fontWeight: 700, color: '#fff', marginBottom: 6 }}>Share your experience</h3>
-            <p style={{ fontSize: 14, color: 'rgba(255,255,255,.45)', marginBottom: 28 }}>Your review helps other businesses make the right decision.</p>
-            <form onSubmit={submitReview}>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginBottom: 14 }}>
-                <div>
-                  <label style={{ fontSize: 12, fontWeight: 700, color: 'rgba(255,255,255,.5)', display: 'block', marginBottom: 5 }}>Your Name *</label>
-                  <input id="rv-name" type="text" placeholder="Jane Kariuki" style={{ ...input, background: 'rgba(255,255,255,.08)', border: '1.5px solid rgba(255,255,255,.12)', color: '#fff' }} required />
-                </div>
-                <div>
-                  <label style={{ fontSize: 12, fontWeight: 700, color: 'rgba(255,255,255,.5)', display: 'block', marginBottom: 5 }}>Company</label>
-                  <input id="rv-co" type="text" placeholder="Your company" style={{ ...input, background: 'rgba(255,255,255,.08)', border: '1.5px solid rgba(255,255,255,.12)', color: '#fff' }} />
-                </div>
-              </div>
-              <div style={{ marginBottom: 14 }}>
-                <label style={{ fontSize: 12, fontWeight: 700, color: 'rgba(255,255,255,.5)', display: 'block', marginBottom: 8 }}>Rating *</label>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  {[1,2,3,4,5].map(v => (
-                    <span key={v} onClick={() => setRating(v)} style={{ fontSize: 28, cursor: 'pointer', opacity: v <= selectedRating ? 1 : 0.25, color: v <= selectedRating ? '#f59e0b' : '#fff', transition: 'opacity .2s' }}>★</span>
-                  ))}
-                </div>
-              </div>
-              <div style={{ marginBottom: 20 }}>
-                <label style={{ fontSize: 12, fontWeight: 700, color: 'rgba(255,255,255,.5)', display: 'block', marginBottom: 5 }}>Your Review *</label>
-                <textarea id="rv-msg" placeholder="Tell others what you love about NexaERP..." style={{ ...input, background: 'rgba(255,255,255,.08)', border: '1.5px solid rgba(255,255,255,.12)', color: '#fff', minHeight: 100, resize: 'vertical' }} required />
-              </div>
-              <button type="submit" style={{ ...btn(T.ink, '#fff', '14px 32px'), fontSize: 15 }}>Submit Review</button>
-              {reviewSuccess && <div style={{ display: 'inline-block', marginLeft: 16, padding: '10px 18px', background: 'rgba(42,144,112,.25)', borderRadius: 10, color: '#9ddbc8', fontSize: 14, fontWeight: 600 }}>✓ Thank you! Your review has been submitted.</div>}
-            </form>
-          </div>
-        </section>
-
         {/* ── PRICING ─────────────────────────────────────────── */}
         <section id="pricing" style={{ padding: '96px 5vw', background: '#fff' }}>
           <div style={{ textAlign: 'center', marginBottom: 48 }}>
@@ -426,26 +549,28 @@ const Home = ({ signedIn = false }) => {
             {/* Starter */}
             <div className="reveal" style={{ borderRadius: 24, padding: '32px 28px', border: `1.5px solid ${T.border}` }}>
               <div style={{ fontSize: 12, fontWeight: 800, letterSpacing: 1.5, textTransform: 'uppercase', color: T.muted, marginBottom: 16 }}>Starter</div>
-              <div style={{ fontFamily: "'Fraunces',serif", fontSize: 44, fontWeight: 700, color: T.ink, lineHeight: 1 }}>{annual ? 'KES 6,800' : 'KES 8,500'}</div>
-              <div style={{ fontSize: 14, color: T.muted, margin: '8px 0 20px' }}>/ month · For small teams</div>
+              <div style={{ fontFamily: "'Fraunces',serif", fontSize: 44, fontWeight: 700, color: T.ink, lineHeight: 1 }}>{formatKes(displayMonthly('starter', annual))}</div>
+              <div style={{ fontSize: 14, color: T.muted, margin: '8px 0 4px' }}>/ month · For small teams</div>
+              <div style={{ fontSize: 13, color: T.ink3, minHeight: 20, marginBottom: 16 }}>{annual ? `Billed annually at ${formatKes(chargeFor('starter', 'annual'), 2)}` : 'Billed each month'}</div>
               <div style={{ height: 1, background: T.border, margin: '20px 0' }} />
               {['Up to 3 users','Finance, Inventory & Payroll','1 warehouse','Basic reporting & CSV','Email support'].map(f => (
                 <div key={f} style={{ display: 'flex', gap: 10, fontSize: 14, color: T.ink2, marginBottom: 10 }}><span style={{ color: T.green }}>✓</span>{f}</div>
               ))}
-              <button onClick={() => initPayment('starter')} style={{ ...btn(T.ink, 'none', '13px'), width: '100%', border: `2px solid ${T.border}`, marginTop: 8, fontSize: 15 }}>Get started</button>
+              <button onClick={() => initPayment('starter')} style={{ ...btn(T.ink, 'none', '13px'), width: '100%', border: `2px solid ${T.border}`, marginTop: 8, fontSize: 15 }}>Subscribe</button>
             </div>
 
             {/* Professional */}
             <div className="reveal" style={{ borderRadius: 24, padding: '32px 28px', background: T.ink, border: 'none', position: 'relative' }}>
               <div style={{ position: 'absolute', top: -14, left: '50%', transform: 'translateX(-50%)', background: T.green, color: '#fff', fontSize: 11, fontWeight: 700, padding: '5px 16px', borderRadius: 100, whiteSpace: 'nowrap' }}>Most Popular</div>
               <div style={{ fontSize: 12, fontWeight: 800, letterSpacing: 1.5, textTransform: 'uppercase', color: 'rgba(255,255,255,.5)', marginBottom: 16 }}>Professional</div>
-              <div style={{ fontFamily: "'Fraunces',serif", fontSize: 44, fontWeight: 700, color: '#fff', lineHeight: 1 }}>{annual ? 'KES 14,800' : 'KES 18,500'}</div>
-              <div style={{ fontSize: 14, color: 'rgba(255,255,255,.5)', margin: '8px 0 20px' }}>/ month · For growing SMEs</div>
+              <div style={{ fontFamily: "'Fraunces',serif", fontSize: 44, fontWeight: 700, color: '#fff', lineHeight: 1 }}>{formatKes(displayMonthly('professional', annual))}</div>
+              <div style={{ fontSize: 14, color: 'rgba(255,255,255,.5)', margin: '8px 0 4px' }}>/ month · For growing SMEs</div>
+              <div style={{ fontSize: 13, color: 'rgba(255,255,255,.72)', minHeight: 20, marginBottom: 16 }}>{annual ? `Billed annually at ${formatKes(chargeFor('professional', 'annual'), 2)}` : 'Billed each month'}</div>
               <div style={{ height: 1, background: 'rgba(255,255,255,.12)', margin: '20px 0' }} />
               {['Up to 10 users','All 9 modules included','3 warehouses (NBI, MSA, KSM)','Advanced reporting & PDF','Custom user roles','Priority support (8h response)','KRA statutory report exports'].map(f => (
                 <div key={f} style={{ display: 'flex', gap: 10, fontSize: 14, color: 'rgba(255,255,255,.8)', marginBottom: 10 }}><span style={{ color: T.greenMid }}>✓</span>{f}</div>
               ))}
-              <button onClick={() => initPayment('professional')} style={{ ...btn('#fff', 'rgba(255,255,255,.12)', '13px'), width: '100%', marginTop: 8, fontSize: 15 }}>Start free trial</button>
+              <button onClick={() => initPayment('professional')} style={{ ...btn('#fff', 'rgba(255,255,255,.12)', '13px'), width: '100%', marginTop: 8, fontSize: 15 }}>Subscribe</button>
             </div>
 
             {/* Enterprise */}
@@ -460,6 +585,104 @@ const Home = ({ signedIn = false }) => {
               <button onClick={() => scrollTo('contact')} style={{ ...btn(T.ink, 'none', '13px'), width: '100%', border: `2px solid ${T.border}`, marginTop: 8, fontSize: 15 }}>Talk to sales</button>
             </div>
           </div>
+        </section>
+
+        {/* ── MODULES ─────────────────────────────────────────── */}
+        <section id="modules" style={{ padding: '96px 5vw', background: T.cream }}>
+          <div style={{ textAlign: 'center', marginBottom: 56 }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, letterSpacing: 1.5, textTransform: 'uppercase', color: T.green, marginBottom: 14 }}>
+              <span style={{ width: 18, height: 2, background: T.green, display: 'inline-block', borderRadius: 1 }} /> All Modules
+            </div>
+            <h2 style={{ fontFamily: "'Fraunces',serif", fontSize: 'clamp(28px,3.5vw,46px)', fontWeight: 700, color: T.ink, lineHeight: 1.12 }}>9 modules. <em style={{ fontStyle:'italic',fontWeight:300,color:T.ink3 }}>One subscription.</em></h2>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 16 }}>
+            {MODULES.map((m, i) => (
+              <div key={i} className="reveal" style={{ ...card, transition: 'transform .2s, box-shadow .2s' }}
+                onMouseEnter={e => { e.currentTarget.style.transform = 'translateY(-3px)'; e.currentTarget.style.boxShadow = '0 8px 32px rgba(28,25,23,.08)'; }}
+                onMouseLeave={e => { e.currentTarget.style.transform = 'translateY(0)'; e.currentTarget.style.boxShadow = 'none'; }}>
+                <div style={{ fontSize: 28, marginBottom: 12 }}>{m.icon}</div>
+                <div style={{ fontFamily: "'Fraunces',serif", fontSize: 17, fontWeight: 700, color: T.ink, marginBottom: 6 }}>{m.name}</div>
+                <div style={{ fontSize: 13, color: T.ink3, lineHeight: 1.6, marginBottom: 14 }}>{m.desc}</div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {m.tags.map(t => <span key={t} style={{ fontSize: 11, fontWeight: 600, color: T.green, background: T.greenLt, borderRadius: 100, padding: '3px 10px' }}>{t}</span>)}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <HomeWalkthrough />
+
+        {/* ── TESTIMONIALS ────────────────────────────────────── */}
+        <section id="testimonials" className="review-bar" aria-label="Customer stories">
+          <div className="review-bar-top">
+            <h2>Loved using NexaERP?</h2>
+            <button type="button" className="review-leave" aria-haspopup="dialog" aria-expanded={reviewFormOpen} onClick={() => setReviewFormOpen(true)}>
+              + Leave a review
+            </button>
+          </div>
+          <div className="review-names">
+            {TESTIMONIALS.map((t, i) => (
+              <button
+                key={t.name}
+                type="button"
+                className={i === openReview ? 'review-person is-selected' : 'review-person'}
+                aria-pressed={i === openReview}
+                onClick={() => setOpenReview(i)}
+              >
+                <span className="review-person-name">{t.name}</span>
+                <span className="review-stars" aria-label={`${t.stars} out of 5 stars`}>{'★'.repeat(t.stars)}</span>
+              </button>
+            ))}
+          </div>
+          <p className="review-featured" aria-live="polite">
+            <span className="review-featured-quote">{TESTIMONIALS[openReview].excerpt}</span>
+            <span className="review-featured-role">{TESTIMONIALS[openReview].role}</span>
+          </p>
+          {reviewFormOpen && (
+            <div className="review-modal-backdrop" onClick={() => setReviewFormOpen(false)}>
+              <div
+                className="review-modal"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="review-dialog-title"
+                onClick={(event) => event.stopPropagation()}
+              >
+                <div className="review-modal-head">
+                  <h3 id="review-dialog-title">Leave a review</h3>
+                  <button type="button" className="review-modal-close" aria-label="Close" onClick={() => setReviewFormOpen(false)}>×</button>
+                </div>
+                <form id="review-form" className="review-form" onSubmit={submitReview}>
+                  <div className="review-fields">
+                    <div>
+                      <label htmlFor="rv-name">Your Name *</label>
+                      <input id="rv-name" type="text" placeholder="Jane Kariuki" style={input} required />
+                    </div>
+                    <div>
+                      <label htmlFor="rv-co">Company</label>
+                      <input id="rv-co" type="text" placeholder="Your company" style={input} />
+                    </div>
+                  </div>
+                  <div>
+                    <span className="review-field-label">Rating *</span>
+                    <div className="review-rating">
+                      {[1, 2, 3, 4, 5].map((v) => (
+                        <button key={v} type="button" aria-label={`${v} star${v === 1 ? '' : 's'}`} onClick={() => setRating(v)} style={{ color: v <= selectedRating ? T.amber : T.muted }}>★</button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <label htmlFor="rv-msg">Your Review *</label>
+                    <textarea id="rv-msg" placeholder="Tell others what you love about NexaERP..." style={{ ...input, minHeight: 64, resize: 'vertical' }} required />
+                  </div>
+                  <div className="review-form-actions">
+                    <button type="submit" style={{ ...btn('#fff', T.green, '8px 16px'), fontSize: 13 }}>Submit Review</button>
+                    {reviewSuccess && <span role="status">Thank you! Your review has been submitted.</span>}
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
         </section>
 
         {/* ── FAQ ─────────────────────────────────────────────── */}
@@ -490,50 +713,90 @@ const Home = ({ signedIn = false }) => {
             <h2 style={{ fontFamily: "'Fraunces',serif", fontSize: 'clamp(28px,3vw,44px)', fontWeight: 700, color: T.ink, marginBottom: 14 }}>Let's talk about <em style={{ fontStyle:'italic',fontWeight:300,color:T.ink3 }}>your business</em></h2>
             <p style={{ fontSize: 16, color: T.muted, marginBottom: 36 }}>Whether you're ready to start or just exploring — we'd love to hear from you.</p>
             {[
-              { icon: '📍', h: 'Visit us',       p: 'Westlands Business Park, Nairobi, Kenya' },
-              { icon: '📧', h: 'Email us',       p: <a href="mailto:nexaerp.contact@gmail.com" style={{ color: 'inherit' }}>nexaerp.contact@gmail.com</a> },
-              { icon: '📞', h: 'Call or WhatsApp',p: '+254 700 000 000 · Mon–Fri, 8am–6pm EAT' },
-              { icon: '⏱', h: 'Sales and support', p: 'Contact us by email for sales and support enquiries.' },
-            ].map(c => (
-              <div key={c.h} style={{ display: 'flex', gap: 14, marginBottom: 24 }}>
-                <div style={{ width: 44, height: 44, borderRadius: 12, background: T.cream, border: `1px solid ${T.border}`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18, flexShrink: 0 }}>{c.icon}</div>
-                <div>
-                  <div style={{ fontSize: 14, fontWeight: 700, color: T.ink, marginBottom: 2 }}>{c.h}</div>
-                  <div style={{ fontSize: 14, color: T.muted }}>{c.p}</div>
-                </div>
-              </div>
-            ))}
+              { icon: '📞', title: 'Call us', label: '+254793595836', href: 'tel:+254793595836' },
+              { icon: '💬', title: 'WhatsApp', label: 'Chat on WhatsApp', href: 'https://wa.me/254793595836', external: true },
+              { icon: '📧', title: 'Email us', label: 'nexaerp.contact@gmail.com', href: 'mailto:nexaerp.contact@gmail.com' },
+            ].map((item) => {
+              const hovered = hoveredContact === item.title;
+              return (
+                <a
+                  key={item.title}
+                  href={item.href}
+                  target={item.external ? '_blank' : undefined}
+                  rel={item.external ? 'noopener noreferrer' : undefined}
+                  onMouseEnter={() => setHoveredContact(item.title)}
+                  onMouseLeave={() => setHoveredContact('')}
+                  style={{
+                    display: 'flex',
+                    gap: 14,
+                    alignItems: 'center',
+                    marginBottom: 16,
+                    padding: 8,
+                    marginLeft: -8,
+                    borderRadius: 14,
+                    textDecoration: 'none',
+                    color: 'inherit',
+                    cursor: 'pointer',
+                    background: hovered ? T.cream : 'transparent',
+                    transform: hovered ? 'translateX(4px)' : 'none',
+                    transition: 'background .2s ease, transform .2s ease',
+                  }}
+                >
+                  <div style={{ width: 44, height: 44, borderRadius: 12, background: hovered ? T.greenLt : T.cream, border: `1px solid ${hovered ? T.green : T.border}`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18, flexShrink: 0, cursor: 'pointer', transition: 'background .2s ease, border-color .2s ease' }}>{item.icon}</div>
+                  <div>
+                    <div style={{ fontSize: 14, fontWeight: 700, color: hovered ? T.green : T.ink, marginBottom: 2, transition: 'color .2s ease' }}>{item.title}</div>
+                    <div style={{ fontSize: 14, color: T.muted }}>{item.label}</div>
+                  </div>
+                </a>
+              );
+            })}
           </div>
 
-          <div style={{ background: T.cream, borderRadius: 24, border: `1px solid ${T.border}`, padding: 36, boxShadow: '0 4px 32px rgba(28,25,23,.07)' }}>
+          <div style={{ background: T.cream, borderRadius: 24, border: `1px solid ${T.border}`, padding: 36, boxShadow: '0 4px 32px rgba(28,25,23,.07)', position: 'relative' }}>
             <form onSubmit={submitContact}>
               <h3 style={{ fontFamily: "'Fraunces',serif", fontSize: 24, fontWeight: 700, color: T.ink, marginBottom: 6 }}>Send us a message</h3>
               <p style={{ fontSize: 14, color: T.muted, marginBottom: 28 }}>
-                Online submissions are not available yet. Email{' '}
+                Tell us what you need, or email{' '}
                 <a href="mailto:nexaerp.contact@gmail.com" style={{ color: T.green, fontWeight: 600 }}>nexaerp.contact@gmail.com</a>
-                {' '}instead.
+                {' '}directly.
               </p>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginBottom: 14 }}>
-                <div><label style={{ fontSize: 13, fontWeight: 600, color: T.ink2, display: 'block', marginBottom: 5 }}>First Name *</label><input type="text" name="first_name" placeholder="Jane" style={input} disabled /></div>
-                <div><label style={{ fontSize: 13, fontWeight: 600, color: T.ink2, display: 'block', marginBottom: 5 }}>Last Name *</label><input type="text" name="last_name" placeholder="Kariuki" style={input} disabled /></div>
+              <div style={{ position: 'absolute', width: 1, height: 1, margin: -1, overflow: 'hidden', clipPath: 'inset(50%)' }} aria-hidden="true">
+                <label htmlFor="company_website">Leave this field blank</label>
+                <input id="company_website" name="company_website" tabIndex={-1} autoComplete="off" value={contact.company_website} onChange={updateContact} />
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginBottom: 14 }}>
-                <div><label style={{ fontSize: 13, fontWeight: 600, color: T.ink2, display: 'block', marginBottom: 5 }}>Email *</label><input type="email" name="email" placeholder="jane@company.com" style={input} disabled /></div>
-                <div><label style={{ fontSize: 13, fontWeight: 600, color: T.ink2, display: 'block', marginBottom: 5 }}>Phone</label><input type="tel" name="phone" placeholder="+254 7XX XXX XXX" style={input} disabled /></div>
+                <div><label htmlFor="contact-first-name" style={{ fontSize: 13, fontWeight: 600, color: T.ink2, display: 'block', marginBottom: 5 }}>First Name *</label><input id="contact-first-name" type="text" name="first_name" placeholder="Jane" autoComplete="given-name" value={contact.first_name} onChange={updateContact} style={input} /></div>
+                <div><label htmlFor="contact-last-name" style={{ fontSize: 13, fontWeight: 600, color: T.ink2, display: 'block', marginBottom: 5 }}>Last Name *</label><input id="contact-last-name" type="text" name="last_name" placeholder="Kariuki" autoComplete="family-name" value={contact.last_name} onChange={updateContact} style={input} /></div>
               </div>
-              <div style={{ marginBottom: 14 }}><label style={{ fontSize: 13, fontWeight: 600, color: T.ink2, display: 'block', marginBottom: 5 }}>Company *</label><input type="text" name="company" placeholder="Your company name" style={input} disabled /></div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginBottom: 14 }}>
+                <div><label htmlFor="contact-email" style={{ fontSize: 13, fontWeight: 600, color: T.ink2, display: 'block', marginBottom: 5 }}>Email *</label><input id="contact-email" type="email" name="email" placeholder="jane@company.com" autoComplete="email" value={contact.email} onChange={updateContact} style={input} /></div>
+                <div><label htmlFor="contact-phone" style={{ fontSize: 13, fontWeight: 600, color: T.ink2, display: 'block', marginBottom: 5 }}>Phone</label><input id="contact-phone" type="tel" name="phone" placeholder="+254 7XX XXX XXX" autoComplete="tel" value={contact.phone} onChange={updateContact} style={input} /></div>
+              </div>
+              <div style={{ marginBottom: 14 }}><label htmlFor="contact-company" style={{ fontSize: 13, fontWeight: 600, color: T.ink2, display: 'block', marginBottom: 5 }}>Company *</label><input id="contact-company" type="text" name="company" placeholder="Your company name" autoComplete="organization" value={contact.company} onChange={updateContact} style={input} /></div>
               <div style={{ marginBottom: 14 }}>
-                <label style={{ fontSize: 13, fontWeight: 600, color: T.ink2, display: 'block', marginBottom: 5 }}>I'm interested in</label>
-                <select name="interest" style={{ ...input }} disabled>
-                  <option>Free Trial — Professional Plan</option>
-                  <option>Starter Plan</option>
-                  <option>Enterprise / Custom Quote</option>
-                  <option>Product Demo</option>
-                  <option>General Inquiry</option>
+                <label htmlFor="contact-interest" style={{ fontSize: 13, fontWeight: 600, color: T.ink2, display: 'block', marginBottom: 5 }}>I'm interested in</label>
+                <select id="contact-interest" name="interest" value={contact.interest} onChange={updateContact} style={{ ...input }}>
+                  {CONTACT_INTERESTS.map((option) => <option key={option} value={option}>{option}</option>)}
                 </select>
               </div>
-              <div style={{ marginBottom: 20 }}><label style={{ fontSize: 13, fontWeight: 600, color: T.ink2, display: 'block', marginBottom: 5 }}>Message</label><textarea name="message" placeholder="Tell us about your business..." style={{ ...input, minHeight: 100, resize: 'vertical' }} disabled /></div>
-              <a href="mailto:nexaerp.contact@gmail.com" style={{ ...btn('#fff', T.green), width: '100%', fontSize: 16, boxShadow: '0 4px 16px rgba(26,107,90,.25)', display: 'block', textAlign: 'center', textDecoration: 'none', boxSizing: 'border-box' }}>Email nexaerp.contact@gmail.com</a>
+              <div style={{ marginBottom: 20 }}><label htmlFor="contact-message" style={{ fontSize: 13, fontWeight: 600, color: T.ink2, display: 'block', marginBottom: 5 }}>Message *</label><textarea id="contact-message" name="message" placeholder="Tell us about your business..." value={contact.message} onChange={updateContact} style={{ ...input, minHeight: 100, resize: 'vertical' }} /></div>
+              {contactError && <p role="alert" style={{ fontSize: 14, color: T.ink, lineHeight: 1.5, marginBottom: 14 }}>{contactError}</p>}
+              {contactSuccess && (
+                <p
+                  role="status"
+                  style={{
+                    fontSize: 14,
+                    color: T.green,
+                    lineHeight: 1.5,
+                    marginBottom: 14,
+                    opacity: contactFading ? 0 : 1,
+                    transition: `opacity ${CONTACT_SUCCESS_FADE_MS}ms ease`,
+                  }}
+                >
+                  {contactSuccess}
+                </p>
+              )}
+              <button type="submit" disabled={contactBusy} style={{ ...btn('#fff', T.green), width: '100%', fontSize: 16, boxShadow: '0 4px 16px rgba(26,107,90,.25)', opacity: contactBusy ? 0.7 : 1 }}>{contactBusy ? 'Sending...' : 'Send message'}</button>
             </form>
           </div>
         </section>
@@ -564,6 +827,7 @@ const Home = ({ signedIn = false }) => {
               { h: 'Product',  links: [
                   { label: 'Features',  id: 'features'  },
                   { label: 'Modules',   id: 'modules'   },
+                  { label: 'How it works', id: 'how-it-works' },
                   { label: 'Pricing',   id: 'pricing'   },
                   { label: 'FAQ',       id: 'faq'       },
               ]},
@@ -614,15 +878,22 @@ const Home = ({ signedIn = false }) => {
               <button onClick={() => setPayModal(false)} style={{ position: 'absolute', top: 14, right: 14, background: 'none', border: 'none', fontSize: 20, cursor: 'pointer', color: T.ink3 }}>✕</button>
 
               <div style={{ background: T.greenLt, color: T.green, fontSize: 11, fontWeight: 700, padding: '5px 14px', borderRadius: 100, display: 'inline-block', marginBottom: 14 }}>{planCfg[currentPlan]?.badge}</div>
-              <h3 style={{ fontFamily: "'Fraunces',serif", fontSize: 24, fontWeight: 700, color: T.ink, marginBottom: 8 }}>Payments are not available yet</h3>
-              <p style={{ fontSize: 14, color: T.muted, lineHeight: 1.6, marginBottom: 20 }}>
-                Online checkout is not connected. Choosing a plan does not start a payment, and no card or mobile-money charge is made.
+              <h3 style={{ fontFamily: "'Fraunces',serif", fontSize: 24, fontWeight: 700, color: T.ink, marginBottom: 8 }}>
+                {signedIn ? 'Confirm subscription' : 'Sign in before paying'}
+              </h3>
+              <p style={{ fontSize: 14, color: T.muted, lineHeight: 1.6, marginBottom: 12 }}>
+                {annual
+                  ? `The price on the plan card is ${formatKes(displayMonthly(currentPlan, true))} per month. This payment is ${formatKes(chargeFor(currentPlan, 'annual'), 2)} for the year.`
+                  : `This payment is ${formatKes(chargeFor(currentPlan, 'monthly'), 2)} for one month.`}
+                {' '}No receipt is issued until NexaERP verifies the payment with Paystack.
               </p>
+              {payError && <p style={{ fontSize: 14, color: T.ink, lineHeight: 1.5, marginBottom: 12 }}>{payError}</p>}
               <button
                 type="button"
-                onClick={() => { setPayModal(false); scrollTo('contact'); }}
-                style={{ ...btn('#fff', T.green), width: '100%', fontSize: 15 }}
-              >Contact us</button>
+                onClick={startCheckout}
+                disabled={payBusy}
+                style={{ ...btn('#fff', T.green), width: '100%', fontSize: 15, opacity: payBusy ? 0.7 : 1 }}
+                >{signedIn ? (payBusy ? 'Preparing payment...' : 'Proceed to payment') : 'Sign in to subscribe'}</button>
             </div>
           </div>
         )}
@@ -631,6 +902,49 @@ const Home = ({ signedIn = false }) => {
           @keyframes blink { 0%,100%{opacity:1} 50%{opacity:.3} }
           * { box-sizing: border-box; margin: 0; padding: 0; }
           a { text-decoration: none; color: inherit; }
+          .review-bar { max-width: 100%; overflow: hidden; padding: 16px 5vw 14px; background: #fff; border-top: 1px solid #e5ddd5; border-bottom: 1px solid #e5ddd5; display: grid; gap: 8px; }
+          .review-bar-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
+          .review-bar-top h2 { font-family: 'Fraunces', serif; font-size: 18px; font-weight: 600; color: #1c1917; line-height: 1.2; }
+          .review-leave { flex-shrink: 0; background: #1a6b5a; color: #fff; border: none; border-radius: 100px; padding: 7px 14px; font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+          .review-leave:hover { background: #14564a; }
+          .review-names { display: flex; align-items: center; overflow-x: auto; max-width: 100%; }
+          .review-person { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 6px; background: none; border: none; border-left: 1px solid #e5ddd5; padding: 2px 14px; cursor: pointer; font: inherit; color: #6b5f57; }
+          .review-person:first-child { border-left: none; padding-left: 0; }
+          .review-person-name { font-size: 13px; font-weight: 700; }
+          .review-person:hover .review-person-name, .review-person.is-selected .review-person-name { color: #1a6b5a; }
+          .review-person.is-selected { box-shadow: inset 0 -2px 0 #1a6b5a; }
+          .review-stars { color: #c8670a; font-size: 11px; letter-spacing: 0.5px; }
+          .review-featured { min-width: 0; font-size: 15px; line-height: 1.35; color: #3d3530; }
+          .review-featured-quote { font-family: 'Fraunces', serif; font-style: italic; font-weight: 400; color: #1c1917; }
+          .review-featured-role { margin-left: 10px; font-size: 12px; color: #6b5f57; }
+          .review-modal-backdrop { position: fixed; inset: 0; z-index: 320; background: rgba(28,25,23,.45); display: flex; align-items: center; justify-content: center; padding: 20px; }
+          .review-modal { width: min(460px, 100%); background: #fff; border: 1px solid #e5ddd5; border-radius: 16px; padding: 16px 16px 14px; box-shadow: 0 16px 40px rgba(28,25,23,.16); }
+          .review-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+          .review-modal-head h3 { font-family: 'Fraunces', serif; font-size: 20px; font-weight: 650; color: #1c1917; }
+          .review-modal-close { width: 28px; height: 28px; border-radius: 50%; border: 1px solid #e5ddd5; background: #fff; color: #3d3530; font-size: 18px; line-height: 1; cursor: pointer; }
+          .review-modal-close:hover { border-color: #1a6b5a; color: #1a6b5a; }
+          .review-form { display: grid; gap: 8px; }
+          .review-form label, .review-field-label { font-size: 12px; font-weight: 700; color: #6b5f57; display: block; margin-bottom: 4px; }
+          .review-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+          .review-rating { display: flex; gap: 2px; }
+          .review-rating button { background: none; border: none; padding: 0; font-size: 18px; line-height: 1; cursor: pointer; }
+          .review-form-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+          .review-form-actions span { font-size: 13px; font-weight: 600; color: #1a6b5a; }
+          @media (max-width: 900px) {
+            .home-nav { height: auto !important; min-height: 70px; flex-wrap: wrap; padding-top: 10px !important; padding-bottom: 10px !important; row-gap: 8px; }
+            .home-nav-links { flex: 1 1 100%; order: 3; justify-content: flex-start; }
+            .home-hero { padding-top: 180px !important; grid-template-columns: 1fr !important; min-height: auto !important; }
+          }
+          @media (max-width: 560px) {
+            .home-hero { padding-top: 260px !important; }
+          }
+          @media (max-width: 800px) {
+            .review-bar { padding: 12px 16px; }
+            .review-names { scroll-snap-type: x mandatory; }
+            .review-person { scroll-snap-align: start; }
+            .review-featured-role { display: block; margin: 2px 0 0; }
+            .review-fields { grid-template-columns: 1fr; }
+          }
         `}</style>
       </div>
     </>

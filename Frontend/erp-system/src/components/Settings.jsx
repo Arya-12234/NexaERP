@@ -1,11 +1,34 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Building2, Globe, Users, Sliders, Bell,
-  ClipboardList, Save, Plus, Trash2, Eye,
-  EyeOff, CheckCircle, Shield, UserPlus,
-  Edit2, ToggleLeft, ToggleRight, AlertTriangle,
-  Key, Mail, Phone, MapPin, FileText,
+  ClipboardList, Save, CheckCircle, Shield, ToggleLeft, ToggleRight, AlertTriangle,
 } from 'lucide-react';
+import { getAuthState, subscribeAuth } from '../erpAuth';
+import {
+  COPY,
+  ONBOARDING_STATUSES,
+  actionMessage,
+  applyAccountToPage,
+  applyRolePayload,
+  assignRole,
+  canRevokeSessions,
+  canViewDirectory,
+  directoryQuery,
+  fetchAccountRoles,
+  fetchRoleCatalog,
+  listAccounts,
+  reactivateAccount,
+  readSignedInAccount,
+  removeRole,
+  returnAccountToApproval,
+  revokeSessions,
+  shouldApplyLoad,
+  showLifecycleActions,
+  showRevokeAction,
+  showRoleControls,
+  statusLabel,
+  suspendAccount,
+} from '../usersApi';
 
 // ── Design tokens ──────────────────────────────────────────────
 const T = {
@@ -36,9 +59,6 @@ const TABS = [
   { id: 'notifications', icon: <Bell size={14} />,          label: 'Notifications' },
   { id: 'audit',         icon: <ClipboardList size={14} />, label: 'Audit Log'     },
 ];
-
-const ROLES = ['Administrator', 'Finance Manager', 'Accountant', 'Inventory Manager',
-               'Procurement Officer', 'Sales Manager', 'HR Manager', 'Viewer'];
 
 const MODULES_LIST = [
   { key: 'finance',   label: 'Finance',   desc: 'GL, Payroll, Fixed Assets', icon: '💰', critical: true  },
@@ -301,140 +321,334 @@ const PreferencesPanel = ({ data, onChange }) => {
 };
 
 // ── USERS ─────────────────────────────────────────────────────
-const UsersPanel = ({ data, onChange }) => {
-  const [users, setUsers]       = useState(data);
-  const [showForm, setShowForm] = useState(false);
-  const [editId, setEditId]     = useState(null);
-  const [form, setForm]         = useState({ name: '', email: '', role: 'Viewer', status: 'Active' });
-  const [saved, setSaved]       = useState(false);
+const EMPTY_FILTERS = { email: '', isActive: '', onboardingStatus: '' };
 
-  const save = (updated) => {
-    setUsers(updated);
-    onChange(updated);
-    setSaved(true);
-    setTimeout(() => setSaved(false), 2000);
+const actionButton = {
+  background: T.accent,
+  color: '#fff',
+  border: 'none',
+  borderRadius: 8,
+  padding: '7px 14px',
+  fontSize: 12,
+  fontWeight: 600,
+  cursor: 'pointer',
+};
+
+const quietButton = {
+  background: T.border,
+  color: T.text,
+  border: 'none',
+  borderRadius: 8,
+  padding: '7px 14px',
+  fontSize: 12,
+  cursor: 'pointer',
+};
+
+const CONFIRM_COPY = {
+  suspend: COPY.suspendConfirm,
+  reactivate: COPY.reactivateConfirm,
+  return_to_approval: COPY.returnConfirm,
+  revoke: COPY.revokeConfirm,
+};
+
+const UsersPanel = () => {
+  const [permissions, setPermissions] = useState(() => getAuthState().permissions);
+  const [draft, setDraft] = useState(EMPTY_FILTERS);
+  const [applied, setApplied] = useState(EMPTY_FILTERS);
+  const [page, setPage] = useState(1);
+  const [loading, setLoading] = useState(false);
+  const [pageData, setPageData] = useState(null);
+  const [directoryError, setDirectoryError] = useState('');
+  const [filterError, setFilterError] = useState('');
+  const [signedIn, setSignedIn] = useState(null);
+  const [selectedId, setSelectedId] = useState(null);
+  const [roleCatalog, setRoleCatalog] = useState([]);
+  const [roleAssignment, setRoleAssignment] = useState(null);
+  const [actionError, setActionError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [pending, setPending] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const loadRef = useRef({ seq: 0, key: '' });
+  const roleRef = useRef(0);
+  const appliedRef = useRef(applied);
+  const pageRef = useRef(pageData);
+  appliedRef.current = applied;
+  pageRef.current = pageData;
+
+  useEffect(() => subscribeAuth(() => setPermissions(getAuthState().permissions)), []);
+
+  const allowed = canViewDirectory(permissions);
+  const selected = pageData && pageData.results
+    ? pageData.results.find((row) => row.id === selectedId) || null
+    : null;
+
+  useEffect(() => {
+    if (!allowed) {
+      setSignedIn(null);
+      setPageData(null);
+      setLoading(false);
+      return undefined;
+    }
+    let current = true;
+    readSignedInAccount()
+      .then((account) => {
+        if (current) setSignedIn(account);
+      })
+      .catch(() => {
+        if (current) setSignedIn(null);
+      });
+    return () => {
+      current = false;
+    };
+  }, [allowed]);
+
+  useEffect(() => {
+    if (!allowed) return undefined;
+    const built = directoryQuery(applied, page);
+    if (!built.ok) return undefined;
+    const key = JSON.stringify(built.params);
+    const seq = loadRef.current.seq + 1;
+    loadRef.current = { seq, key };
+    let current = true;
+    setLoading(true);
+    setDirectoryError('');
+    listAccounts(built.params)
+      .then((data) => {
+        if (!current || !shouldApplyLoad(seq, loadRef.current.seq, key, loadRef.current.key)) return;
+        setPageData(data && Array.isArray(data.results) ? data : { count: 0, next: null, previous: null, results: [] });
+        setLoading(false);
+      })
+      .catch((error) => {
+        if (!current || !shouldApplyLoad(seq, loadRef.current.seq, key, loadRef.current.key)) return;
+        setPageData({ count: 0, next: null, previous: null, results: [] });
+        setDirectoryError(error && error.response && error.response.status === 403
+          ? COPY.directoryRestricted
+          : actionMessage(error));
+        setLoading(false);
+      });
+    return () => {
+      current = false;
+    };
+  }, [allowed, applied, page]);
+
+  useEffect(() => {
+    const account = pageData && Array.isArray(pageData.results)
+      ? pageData.results.find((row) => row.id === selectedId) || null
+      : null;
+    if (!showRoleControls(permissions, account, signedIn)) {
+      setRoleCatalog([]);
+      setRoleAssignment(null);
+      return undefined;
+    }
+    const seq = roleRef.current + 1;
+    roleRef.current = seq;
+    const accountId = account.id;
+    let current = true;
+    Promise.all([fetchRoleCatalog(), fetchAccountRoles(accountId)])
+      .then(([catalog, assignment]) => {
+        if (!current || seq !== roleRef.current) return;
+        const groups = catalog && Array.isArray(catalog.groups) ? catalog.groups : [];
+        setRoleCatalog(groups.filter((group) => group && typeof group.name === 'string'));
+        setRoleAssignment(applyRolePayload(assignment));
+      })
+      .catch((error) => {
+        if (!current || seq !== roleRef.current) return;
+        setRoleCatalog([]);
+        setRoleAssignment(null);
+        setActionError(actionMessage(error));
+      });
+    return () => {
+      current = false;
+    };
+  }, [permissions, selectedId, signedIn, pageData]);
+
+  const applyFilters = () => {
+    const built = directoryQuery(draft, 1);
+    if (!built.ok) {
+      setFilterError(COPY.invalidEmail);
+      return;
+    }
+    setFilterError('');
+    setPage(1);
+    setApplied({ ...draft });
+    setSelectedId(null);
+    setPending(null);
   };
 
-  const addUser = () => {
-    if (!form.name || !form.email) return;
-    const updated = editId
-      ? users.map(u => u.id === editId ? { ...u, ...form } : u)
-      : [...users, { ...form, id: Date.now(), lastLogin: '—' }];
-    save(updated);
-    setShowForm(false);
-    setEditId(null);
-    setForm({ name: '', email: '', role: 'Viewer', status: 'Active' });
+  const runConfirmed = async () => {
+    if (!pending || busy) return;
+    const keyAtSend = loadRef.current.key;
+    const accountId = pending.accountId;
+    setBusy(true);
+    setActionError('');
+    setNotice('');
+    try {
+      if (pending.kind === 'revoke') {
+        if (!canRevokeSessions(permissions)) return;
+        await revokeSessions(accountId);
+        if (loadRef.current.key !== keyAtSend) return;
+        setNotice(COPY.revokeSuccess);
+        setPending(null);
+        return;
+      }
+      if (!showLifecycleActions(permissions, { id: accountId, email: pending.email }, signedIn)) return;
+      const runners = {
+        suspend: suspendAccount,
+        reactivate: reactivateAccount,
+        return_to_approval: returnAccountToApproval,
+      };
+      const updated = await runners[pending.kind](accountId);
+      if (loadRef.current.key !== keyAtSend) return;
+      const nextPage = applyAccountToPage(pageRef.current, updated, appliedRef.current);
+      const stillThere = Boolean(nextPage && nextPage.results && nextPage.results.some((row) => row.id === updated.id));
+      setPageData(nextPage);
+      setSelectedId(stillThere ? updated.id : null);
+      setPending(null);
+    } catch (error) {
+      if (loadRef.current.key !== keyAtSend) return;
+      setActionError(actionMessage(error));
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const removeUser = (id) => save(users.filter(u => u.id !== id));
-
-  const startEdit = (u) => {
-    setForm({ name: u.name, email: u.email, role: u.role, status: u.status });
-    setEditId(u.id);
-    setShowForm(true);
+  const changeRole = async (groupName, assigned) => {
+    if (!selected || busy || !showRoleControls(permissions, selected, signedIn)) return;
+    const accountId = selected.id;
+    const roleSeq = roleRef.current;
+    setBusy(true);
+    setActionError('');
+    setNotice('');
+    try {
+      const payload = assigned
+        ? await removeRole(accountId, groupName)
+        : await assignRole(accountId, groupName);
+      if (roleSeq !== roleRef.current || selectedId !== accountId) return;
+      setRoleAssignment(applyRolePayload(payload));
+    } catch (error) {
+      if (roleSeq !== roleRef.current) return;
+      setActionError(actionMessage(error));
+    } finally {
+      setBusy(false);
+    }
   };
+
+  if (!allowed) {
+    return (
+      <Card title="Account directory">
+        <p role="alert" style={{ margin: 0, fontSize: 13, color: T.text }}>{COPY.directoryRestricted}</p>
+      </Card>
+    );
+  }
+
+  const lifecycleVisible = showLifecycleActions(permissions, selected, signedIn);
+  const rolesVisible = showRoleControls(permissions, selected, signedIn);
+  const revokeVisible = Boolean(selected && showRevokeAction(permissions));
 
   return (
     <>
-      <Card title={`User Management — ${users.length} users`}
-        action={
-          <div style={{ display: 'flex', gap: 8 }}>
-            {saved && <span style={{ fontSize: 12, color: T.green, display: 'flex', alignItems: 'center', gap: 4 }}><CheckCircle size={13} /> Saved</span>}
-            <button onClick={() => { setShowForm(!showForm); setEditId(null); setForm({ name: '', email: '', role: 'Viewer', status: 'Active' }); }}
-              style={{ display: 'flex', alignItems: 'center', gap: 6, background: T.accent, color: '#fff', border: 'none', borderRadius: 8, padding: '7px 14px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>
-              <UserPlus size={13} /> Invite User
-            </button>
+      <Card title="Account directory" subtitle="Accounts from the application directory">
+        <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr 1fr auto', gap: 10, marginBottom: 14 }}>
+          <Field label="Email">
+            <Input value={draft.email} onChange={(event) => setDraft({ ...draft, email: event.target.value })} placeholder="name@company.com" />
+          </Field>
+          <Field label="Activity">
+            <Select value={draft.isActive} onChange={(event) => setDraft({ ...draft, isActive: event.target.value })}
+              options={[{ value: '', label: 'All activity' }, { value: 'true', label: 'Active' }, { value: 'false', label: 'Inactive' }]} />
+          </Field>
+          <Field label="Onboarding">
+            <Select value={draft.onboardingStatus} onChange={(event) => setDraft({ ...draft, onboardingStatus: event.target.value })}
+              options={[
+                { value: '', label: 'All statuses' },
+                ...ONBOARDING_STATUSES.map((status) => ({ value: status, label: statusLabel(status) })),
+              ]} />
+          </Field>
+          <div style={{ alignSelf: 'end' }}>
+            <button type="button" onClick={applyFilters} style={actionButton}>Apply filters</button>
           </div>
-        }>
-
-        {showForm && (
-          <div style={{ background: T.accentDim, borderRadius: 10, padding: 16, marginBottom: 16 }}>
-            <p style={{ margin: '0 0 12px', fontSize: 12, fontWeight: 600, color: T.accent }}>{editId ? 'Edit User' : 'Invite New User'}</p>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-              <Field label="Full Name"><Input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="Jane Doe" /></Field>
-              <Field label="Email"><Input value={form.email} onChange={e => setForm({ ...form, email: e.target.value })} placeholder="jane@company.com" type="email" /></Field>
-              <Field label="Role"><Select value={form.role} onChange={e => setForm({ ...form, role: e.target.value })} options={ROLES} /></Field>
-              <Field label="Status"><Select value={form.status} onChange={e => setForm({ ...form, status: e.target.value })} options={['Active','Inactive']} /></Field>
-            </div>
-            <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-              <button onClick={addUser}
-                style={{ background: T.accent, color: '#fff', border: 'none', borderRadius: 8, padding: '7px 16px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>
-                {editId ? 'Update User' : 'Send Invite'}
-              </button>
-              <button onClick={() => { setShowForm(false); setEditId(null); }}
-                style={{ background: T.border, color: T.text, border: 'none', borderRadius: 8, padding: '7px 16px', fontSize: 12, cursor: 'pointer' }}>
-                Cancel
-              </button>
-            </div>
-          </div>
+        </div>
+        {filterError && <p role="alert" style={{ margin: '0 0 12px', fontSize: 12, color: T.red }}>{filterError}</p>}
+        {directoryError && <p role="alert" style={{ margin: '0 0 12px', fontSize: 12, color: T.red }}>{directoryError}</p>}
+        {loading && <p style={{ margin: '0 0 12px', fontSize: 13, color: T.muted }}>{COPY.loading}</p>}
+        {!loading && !directoryError && pageData && pageData.results.length === 0 && (
+          <p style={{ margin: '0 0 12px', fontSize: 13, color: T.muted }}>{COPY.empty}</p>
         )}
-
-        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-          <thead>
-            <tr style={{ borderBottom: `2px solid ${T.border}` }}>
-              {['User', 'Email', 'Role', 'Status', 'Last Login', 'Actions'].map(h => (
-                <th key={h} style={{ textAlign: 'left', padding: '8px 12px', fontSize: 11, fontWeight: 600, color: T.muted }}>{h}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {users.map(u => (
-              <tr key={u.id} style={{ borderBottom: `1px solid ${T.border}` }}>
-                <td style={{ padding: '12px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <div style={{ width: 32, height: 32, borderRadius: '50%', background: T.accent, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff', fontSize: 12, fontWeight: 700, flexShrink: 0 }}>
-                      {u.name.charAt(0)}
-                    </div>
-                    <span style={{ fontWeight: 600 }}>{u.name}</span>
-                  </div>
-                </td>
-                <td style={{ padding: '12px', color: T.muted, fontSize: 12 }}>{u.email}</td>
-                <td style={{ padding: '12px' }}>
-                  <span style={{ background: T.accentDim, color: T.accent, fontSize: 11, fontWeight: 600, padding: '3px 10px', borderRadius: 10 }}>{u.role}</span>
-                </td>
-                <td style={{ padding: '12px' }}>
-                  <span style={{ background: u.status === 'Active' ? T.greenDim : T.redDim, color: u.status === 'Active' ? T.green : T.red, fontSize: 11, fontWeight: 600, padding: '3px 10px', borderRadius: 10 }}>{u.status}</span>
-                </td>
-                <td style={{ padding: '12px', color: T.muted, fontSize: 12 }}>{u.lastLogin}</td>
-                <td style={{ padding: '12px' }}>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button onClick={() => startEdit(u)}
-                      style={{ background: T.blueDim, color: T.blue, border: 'none', borderRadius: 6, padding: '4px 10px', fontSize: 11, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4 }}>
-                      <Edit2 size={11} /> Edit
-                    </button>
-                    {u.id !== 1 && (
-                      <button onClick={() => removeUser(u.id)}
-                        style={{ background: T.redDim, color: T.red, border: 'none', borderRadius: 6, padding: '4px 10px', fontSize: 11, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4 }}>
-                        <Trash2 size={11} /> Remove
-                      </button>
-                    )}
-                  </div>
-                </td>
+        {pageData && pageData.results.length > 0 && (
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+            <thead>
+              <tr style={{ borderBottom: `2px solid ${T.border}` }}>
+                {['Email', 'Activity', 'Onboarding', ''].map((heading) => (
+                  <th key={heading || 'select'} style={{ textAlign: 'left', padding: '8px 12px', fontSize: 11, fontWeight: 600, color: T.muted }}>{heading}</th>
+                ))}
               </tr>
-            ))}
-          </tbody>
-        </table>
-      </Card>
-
-      <Card title="Role Permissions" subtitle="Overview of access levels">
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 10 }}>
-          {[
-            { role: 'Administrator',     perms: ['All modules', 'User management', 'Settings'] },
-            { role: 'Finance Manager',   perms: ['Finance', 'Payroll', 'AR', 'AP', 'Reporting'] },
-            { role: 'Inventory Manager', perms: ['Inventory', 'Purchase', 'Reporting'] },
-            { role: 'Viewer',            perms: ['Read-only access to all modules'] },
-          ].map(r => (
-            <div key={r.role} style={{ background: T.bg, borderRadius: 10, padding: '12px 14px' }}>
-              <p style={{ margin: '0 0 8px', fontSize: 12, fontWeight: 700, color: T.text }}>{r.role}</p>
-              {r.perms.map(p => (
-                <div key={p} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: T.muted, marginBottom: 4 }}>
-                  <CheckCircle size={10} color={T.green} /> {p}
-                </div>
+            </thead>
+            <tbody>
+              {pageData.results.map((row) => (
+                <tr key={row.id} style={{ borderBottom: `1px solid ${T.border}`, background: row.id === selectedId ? T.accentDim : 'transparent' }}>
+                  <td style={{ padding: '12px', fontWeight: 600 }}>{row.email}</td>
+                  <td style={{ padding: '12px' }}>{row.is_active ? 'Active' : 'Inactive'}</td>
+                  <td style={{ padding: '12px' }}>{statusLabel(row.onboarding_status)}</td>
+                  <td style={{ padding: '12px' }}>
+                    <button type="button" onClick={() => { setSelectedId(row.id); setPending(null); setActionError(''); setNotice(''); }} style={quietButton}>
+                      View account
+                    </button>
+                  </td>
+                </tr>
               ))}
-            </div>
-          ))}
+            </tbody>
+          </table>
+        )}
+        <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
+          <button type="button" style={quietButton} disabled={!pageData || !pageData.previous || loading} onClick={() => setPage((current) => Math.max(1, current - 1))}>Previous page</button>
+          <button type="button" style={quietButton} disabled={!pageData || !pageData.next || loading} onClick={() => setPage((current) => current + 1)}>Next page</button>
         </div>
       </Card>
+
+      {selected && (
+        <Card title="Selected account" subtitle={selected.email}>
+          <p style={{ margin: '0 0 8px', fontSize: 13 }}>Activity: {selected.is_active ? 'Active' : 'Inactive'}</p>
+          <p style={{ margin: '0 0 14px', fontSize: 13 }}>Onboarding: {statusLabel(selected.onboarding_status)}</p>
+          {actionError && <p role="alert" style={{ margin: '0 0 12px', fontSize: 12, color: T.red }}>{actionError}</p>}
+          {notice && <p role="status" style={{ margin: '0 0 12px', fontSize: 12, color: T.green }}>{notice}</p>}
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            {lifecycleVisible && (
+              <>
+                <button type="button" style={actionButton} onClick={() => setPending({ kind: 'suspend', accountId: selected.id, email: selected.email })}>Suspend account</button>
+                <button type="button" style={actionButton} onClick={() => setPending({ kind: 'reactivate', accountId: selected.id, email: selected.email })}>Reactivate account</button>
+                <button type="button" style={actionButton} onClick={() => setPending({ kind: 'return_to_approval', accountId: selected.id, email: selected.email })}>Return to approval</button>
+              </>
+            )}
+            {revokeVisible && (
+              <button type="button" style={{ ...actionButton, background: T.red }} onClick={() => setPending({ kind: 'revoke', accountId: selected.id, email: selected.email })}>Revoke API sessions</button>
+            )}
+          </div>
+          {pending && pending.accountId === selected.id && (
+            <div style={{ marginTop: 14, background: T.amberDim, borderRadius: 10, padding: 14 }}>
+              <p style={{ margin: '0 0 12px', fontSize: 13, color: T.text }}>{CONFIRM_COPY[pending.kind]}</p>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" style={actionButton} disabled={busy} onClick={runConfirmed}>Confirm action</button>
+                <button type="button" style={quietButton} disabled={busy} onClick={() => setPending(null)}>Cancel</button>
+              </div>
+            </div>
+          )}
+          {rolesVisible && (
+            <div style={{ marginTop: 16 }}>
+              <p style={{ margin: '0 0 8px', fontSize: 12, color: T.muted }}>{COPY.rolesNote}</p>
+              {roleCatalog.map((group) => {
+                const assigned = Boolean(roleAssignment && roleAssignment.groups.includes(group.name));
+                return (
+                  <div key={group.name} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 0', borderBottom: `1px solid ${T.border}` }}>
+                    <span style={{ fontSize: 13, fontWeight: 600 }}>{group.name}{assigned ? ' · assigned' : ''}</span>
+                    <button type="button" style={quietButton} disabled={busy} onClick={() => changeRole(group.name, assigned)}>
+                      {assigned ? `Remove ${group.name}` : `Assign ${group.name}`}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Card>
+      )}
     </>
   );
 };

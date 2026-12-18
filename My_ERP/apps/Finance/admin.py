@@ -26,8 +26,16 @@ class JournalLineInline(admin.TabularInline):
             return False
         return super().has_delete_permission(request, obj)
 
+    def _entry_for(self, obj):
+        if obj is None:
+            return None
+        if isinstance(obj, JournalEntry):
+            return obj
+        return getattr(obj, 'entry', None)
+
     def get_readonly_fields(self, request, obj=None):
-        if obj is not None and self._posted_or_void(obj.entry):
+        # Django passes the parent journal. Tests may pass an individual line.
+        if self._posted_or_void(self._entry_for(obj)):
             return ['account', 'description', 'debit', 'credit']
         return []
 
@@ -55,5 +63,15 @@ class JournalEntryAdmin(admin.ModelAdmin):
             JournalEntry.Status.POSTED,
             JournalEntry.Status.VOID,
         ):
-            fields.append('status')
+            for name in ('status', 'date', 'description', 'source', 'notes', 'created_by'):
+                if name not in fields:
+                    fields.append(name)
         return fields
+
+    def has_delete_permission(self, request, obj=None):
+        if obj is not None and obj.status in (
+            JournalEntry.Status.POSTED,
+            JournalEntry.Status.VOID,
+        ):
+            return False
+        return super().has_delete_permission(request, obj)

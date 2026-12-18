@@ -9,9 +9,18 @@ from apps.Users.permissions import HasPerm, NexaAuthPhaseMixin
 from django.shortcuts import get_object_or_404
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
+from django.db.models import Sum
 from decimal import Decimal
 
 from .models import Account, JournalEntry, JournalLine
+
+
+def _validation_detail(exc):
+    """Return one validation message and never a traceback."""
+    messages = getattr(exc, 'messages', None) or []
+    if messages:
+        return messages[0]
+    return 'The journal could not be saved.'
 from .serializers import (
     AccountSerializer,
     JournalEntrySerializer,
@@ -141,7 +150,7 @@ class PostJournalEntryView(NexaAuthPhaseMixin, APIView):
             entry.post()
         except ValidationError as e:
             return Response(
-                {'detail': str(e.message)},
+                {'detail': _validation_detail(e)},
                 status=status.HTTP_400_BAD_REQUEST
             )
         serializer = JournalEntrySerializer(entry)
@@ -224,8 +233,10 @@ class TrialBalanceView(NexaAuthPhaseMixin, APIView):
     """
     GET /api/finance/trial-balance/
 
-    Returns all accounts with their debit/credit balances from posted entries.
-    Also returns totals and a balanced flag.
+    Returns debit/credit balances from posted entries.
+    Inactive accounts stay in the query so a deactivated account with posted
+    history is still reported. Accounts with no posted activity in the
+    selected period are skipped. Also returns totals and a balanced flag.
 
     Optional query params:
       ?date_from=YYYY-MM-DD
@@ -241,18 +252,18 @@ class TrialBalanceView(NexaAuthPhaseMixin, APIView):
         if date_to:
             posted_entries = posted_entries.filter(date__lte=date_to)
 
-        accounts = Account.objects.filter(is_active=True).order_by('code')
+        accounts = Account.objects.order_by('code')
         rows = []
         total_debit  = Decimal('0.00')
         total_credit = Decimal('0.00')
 
         for account in accounts:
-            lines = JournalLine.objects.filter(
+            totals = JournalLine.objects.filter(
                 entry__in=posted_entries,
                 account=account,
-            )
-            dr = sum(l.debit  for l in lines) or Decimal('0.00')
-            cr = sum(l.credit for l in lines) or Decimal('0.00')
+            ).aggregate(debit=Sum('debit'), credit=Sum('credit'))
+            dr = totals['debit'] or Decimal('0.00')
+            cr = totals['credit'] or Decimal('0.00')
 
             if dr == 0 and cr == 0:
                 continue  # skip accounts with no activity

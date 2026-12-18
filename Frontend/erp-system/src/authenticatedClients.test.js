@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import axios from 'axios';
 import { clearAuth, getAccessToken, syncFirebaseUser } from './erpAuth';
 import Support from './components/Support';
@@ -119,11 +119,48 @@ describe('Support status checks', () => {
       expect(call[1].method).toBeUndefined();
       expect(call[1].signal).toBeDefined();
     });
+    expect(await screen.findByRole('button', { name: 'Re-check' })).toBeEnabled();
+    [
+      'API Server',
+      'Database',
+      'Authentication',
+      'Finance Module',
+      'Inventory Module',
+      'Orders Module',
+      'Purchase Module',
+      'Reporting Module',
+    ].forEach((name) => expect(screen.getByText(name)).toBeInTheDocument());
+    expectNoTechnicalDetails();
+  });
+
+  test('re-check runs the same health checks again', async () => {
+    await syncFirebaseUser(user('uid-support'));
+    render(<Support />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Re-check' })).toBeEnabled());
+    const before = global.fetch.mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: 'Re-check' }));
+    await waitFor(() => expect(global.fetch.mock.calls.length).toBeGreaterThan(before));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Re-check' })).toBeEnabled());
+    expect(screen.getByText('Partial Degradation')).toBeInTheDocument();
   });
 
   test('does not call the API when no access token is stored', async () => {
     render(<Support />);
-    expect(await screen.findAllByText('Unknown')).not.toHaveLength(0);
+    expect(await screen.findAllByText('Unknown')).toHaveLength(8);
     expect(global.fetch).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Re-check' })).toBeEnabled();
+    expectNoTechnicalDetails();
   });
 });
+
+function expectNoTechnicalDetails() {
+  expect(screen.queryByText('System Information')).not.toBeInTheDocument();
+  expect(screen.queryByText('Technical Diagnostics')).not.toBeInTheDocument();
+  expect(screen.queryByText(/Django/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/erp_db/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/PostgreSQL/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/React 19/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/Firebase/)).not.toBeInTheDocument();
+  expect(screen.queryByText('http://localhost:8000')).not.toBeInTheDocument();
+  expect(screen.queryByText('Development')).not.toBeInTheDocument();
+}

@@ -13,6 +13,7 @@ export const financeApi = {
   createAccount:      (data)       => api.post('/finance/accounts/', data),
   getAccount:         (id)         => api.get(`/finance/accounts/${id}/`),
   updateAccount:      (id, data)   => api.put(`/finance/accounts/${id}/`, data),
+  deleteAccount:      (id)         => api.delete(`/finance/accounts/${id}/`),
 
   // Journal Entries
   getJournalEntries:  (params)     => api.get('/finance/journal-entries/', { params }),
@@ -148,4 +149,17 @@ export const arApi = {
 
   // Receipts
   getReceipts:          (params)     => api.get('/ar/receipts/', { params }),
+};
+
+// ── Subscription billing ───────────────────────────────────────
+// Endpoints: /api/billing/  (NexaERP plans, not Finance invoices or AP payments)
+export const billingApi = {
+  startCheckout: (data) => api.post('/billing/checkout/', data),
+  verifyCheckout: (reference) => api.post(`/billing/checkout/${encodeURIComponent(reference)}/verify/`),
+  listReceipts: () => api.get('/billing/receipts/'),
+  downloadReceipt: (number) => saveAuthenticatedFile(
+    api,
+    `/billing/receipts/${encodeURIComponent(number)}/pdf/`,
+    { fallbackName: `${number}.pdf` },
+  ),
 };

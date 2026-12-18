@@ -60,6 +60,8 @@ INSTALLED_APPS = [
     'apps.Orders.apps.OrdersConfig',
     'apps.Purchase.apps.PurchaseConfig',
     'apps.Reporting.apps.ReportingConfig',
+    'apps.Billing.apps.BillingConfig',
+    'apps.Contact.apps.ContactConfig',
 ]
 
 MIDDLEWARE = [
@@ -107,7 +109,7 @@ DATABASES = {
 # ── DRF + JWT ──────────────────────────────────────────────────
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
+        'apps.Users.session.NexaJWTAuthentication',
     ),
     'DEFAULT_RENDERER_CLASSES': [
         'rest_framework.renderers.JSONRenderer',
@@ -115,16 +117,62 @@ REST_FRAMEWORK = {
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 50,
     'EXCEPTION_HANDLER': 'apps.Users.exceptions.nexa_exception_handler',
+    'DEFAULT_THROTTLE_RATES': {
+        'contact': '5/hour',
+    },
 }
 
 # ── CORS ───────────────────────────────────────────────────────
 CORS_ALLOWED_ORIGINS = [
-    'http://localhost:3000',
-    'http://127.0.0.1:3000',
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:3001",
 ]
+
 CORS_EXPOSE_HEADERS = [
     'X-Nexa-Auth-Phase',
+    'Content-Disposition',
 ]
+
+# Server-only. An empty secret keeps checkout unavailable and never reaches the browser.
+PAYSTACK_SECRET_KEY = os.environ.get('PAYSTACK_SECRET_KEY', '').strip()
+PAYSTACK_CALLBACK_URL = os.environ.get('PAYSTACK_CALLBACK_URL', 'http://localhost:3000/home').strip()
+PAYSTACK_API_BASE = 'https://api.paystack.co'
+
+# Server-only contact mail. Empty SMTP settings keep the form from claiming a message was sent.
+def _optional_env(name, default=''):
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    cleaned = str(value).strip()
+    return cleaned or default
+
+
+def _env_flag(name, default=True):
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip().lower() in {'1', 'true', 'yes', 'on'}
+
+
+def _env_port(name, default=587):
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        return default
+
+
+EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+EMAIL_HOST = _optional_env('EMAIL_HOST')
+EMAIL_PORT = _env_port('EMAIL_PORT')
+EMAIL_HOST_USER = _optional_env('EMAIL_HOST_USER')
+EMAIL_HOST_PASSWORD = _optional_env('EMAIL_HOST_PASSWORD')
+EMAIL_USE_TLS = _env_flag('EMAIL_USE_TLS', True)
+DEFAULT_FROM_EMAIL = _optional_env('DEFAULT_FROM_EMAIL', 'nexaerp.contact@gmail.com')
+CONTACT_TO_EMAIL = _optional_env('CONTACT_TO_EMAIL', 'nexaerp.contact@gmail.com')
 
 # ── Firebase Auth Backend ──────────────────────────────────────
 AUTHENTICATION_BACKENDS = [

@@ -231,7 +231,7 @@ const SystemStatusPanel = () => {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {/* Overall banner */}
-      <div style={{ background: checking ? T.amberDim : allOk ? T.greenDim : anyDown ? T.redDim : T.amberDim, borderRadius: 14, padding: '18px 24px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+      <div style={{ background: checking ? T.amberDim : allOk ? T.greenDim : anyDown ? T.redDim : T.amberDim, borderRadius: 14, padding: '18px 24px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           {checking
             ? <Clock size={28} color={T.amber} />
@@ -253,7 +253,7 @@ const SystemStatusPanel = () => {
       </div>
 
       {/* Service grid */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 12 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12 }}>
         {SYSTEM_SERVICES.map(svc => {
           const s = statusStyle(statuses[svc.key]);
           return (
@@ -267,25 +267,6 @@ const SystemStatusPanel = () => {
           );
         })}
       </div>
-
-      {/* Uptime summary */}
-      <Card title="System Information">
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 12 }}>
-          {[
-            { label: 'Backend',     value: 'Django 5.x + DRF'     },
-            { label: 'Database',    value: 'PostgreSQL (erp_db)'  },
-            { label: 'Frontend',    value: 'React 19'             },
-            { label: 'Auth',        value: 'Firebase + JWT'       },
-            { label: 'API Base',    value: API_BASE_URL },
-            { label: 'Environment', value: 'Development'          },
-          ].map(r => (
-            <div key={r.label} style={{ background: T.bg, borderRadius: 8, padding: '10px 14px' }}>
-              <p style={{ margin: 0, fontSize: 10, color: T.muted }}>{r.label}</p>
-              <p style={{ margin: '3px 0 0', fontSize: 12, fontWeight: 600, color: T.text }}>{r.value}</p>
-            </div>
-          ))}
-        </div>
-      </Card>
     </div>
   );
 };

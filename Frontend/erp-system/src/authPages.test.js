@@ -5,6 +5,7 @@ import {
   browserLocalPersistence,
   browserSessionPersistence,
   createUserWithEmailAndPassword,
+  sendEmailVerification,
   sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
@@ -26,6 +27,7 @@ jest.mock('firebase/auth', () => ({
   signOut: jest.fn(() => Promise.resolve()),
   signInWithEmailAndPassword: jest.fn(() => Promise.resolve()),
   createUserWithEmailAndPassword: jest.fn(() => Promise.resolve({ user: null })),
+  sendEmailVerification: jest.fn(() => Promise.resolve()),
   sendPasswordResetEmail: jest.fn(() => Promise.resolve()),
   setPersistence: jest.fn(() => Promise.resolve()),
   browserLocalPersistence: { type: 'LOCAL' },
@@ -34,9 +36,25 @@ jest.mock('firebase/auth', () => ({
 
 jest.mock('./components/Dashboard', () => () => <h1>ERP dashboard</h1>);
 
-jest.mock('axios', () => ({
-  post: jest.fn(),
-}));
+jest.mock('axios', () => {
+  const post = jest.fn();
+  const client = {
+    get: () => Promise.resolve({ data: [] }),
+    post: () => Promise.resolve({ data: {} }),
+    put: () => Promise.resolve({ data: {} }),
+    patch: () => Promise.resolve({ data: {} }),
+    delete: () => Promise.resolve({ data: {} }),
+    request: () => Promise.resolve({ data: {} }),
+    interceptors: {
+      request: { use() {} },
+      response: { use() {} },
+    },
+  };
+  return {
+    post,
+    create: () => client,
+  };
+});
 
 function firebaseUser(uid, email = 'owner@example.com') {
   return {
@@ -122,6 +140,7 @@ describe('login and registration pages', () => {
     render(<App />);
     await settle(current);
     fireEvent.click(screen.getByRole('button', { name: 'Sign out and use another account' }));
+    await act(async () => {});
     expect(signOut).toHaveBeenCalledWith(auth);
     await settle(null);
     expect(screen.getByRole('heading', { name: 'Login' })).toBeInTheDocument();
@@ -141,6 +160,7 @@ describe('login and registration pages', () => {
     expect(window.location.pathname).toBe('/register');
 
     fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    await act(async () => {});
     expect(signOut).toHaveBeenCalledWith(auth);
     await settle(null);
     expect(screen.getByRole('heading', { name: 'Register' })).toBeInTheDocument();
@@ -168,6 +188,7 @@ describe('login and registration pages', () => {
     });
 
     expect(createUserWithEmailAndPassword).toHaveBeenCalledWith(auth, 'new@example.com', 'new-password');
+    expect(sendEmailVerification).toHaveBeenCalledWith(created);
 
     await act(async () => {
       authCallbacks[0](created);
@@ -182,6 +203,45 @@ describe('login and registration pages', () => {
     expect(screen.getByText(/signed in as new@example.com/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Go to dashboard' }));
     expect(await screen.findByRole('heading', { name: 'ERP dashboard' })).toBeInTheDocument();
+  });
+
+  test('a verification email failure does not open an approved session', async () => {
+    const created = firebaseUser('email-send-failed', 'new@example.com');
+    createUserWithEmailAndPassword.mockResolvedValue({ user: created });
+    sendEmailVerification.mockRejectedValueOnce(new Error('could not send'));
+    const rejected = new Error('exchange rejected');
+    rejected.response = {
+      status: 403,
+      data: {
+        status: 'pending_email_verification',
+        detail: 'planted-secret-value',
+      },
+    };
+    axios.post.mockRejectedValueOnce(rejected);
+
+    window.history.pushState({}, '', '/register');
+    render(<App />);
+    await settle(null);
+
+    fireEvent.change(screen.getByPlaceholderText('Email'), { target: { value: 'new@example.com' } });
+    fireEvent.change(screen.getByPlaceholderText('Password'), { target: { value: 'new-password' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Create Account' }));
+    });
+
+    expect(sendEmailVerification).toHaveBeenCalledWith(created);
+    expect(screen.getByText('The verification message could not be sent. Confirm it from the next screen when it arrives.')).toBeInTheDocument();
+    expect(screen.queryByText('could not send')).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Account created successfully' })).not.toBeInTheDocument();
+
+    await act(async () => {
+      authCallbacks[0](created);
+    });
+
+    expect(await screen.findByText('Email verification is required')).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'ERP dashboard' })).not.toBeInTheDocument();
+    expect(screen.queryByText('planted-secret-value')).not.toBeInTheDocument();
+    expect(screen.queryByText('could not send')).not.toBeInTheDocument();
   });
 
   test('forgot password sends a Firebase reset email for the entered address', async () => {
@@ -264,6 +324,7 @@ describe('login and registration pages', () => {
 
     expect(await screen.findByRole('button', { name: 'Sign out' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    await act(async () => {});
     expect(signOut).toHaveBeenCalledWith(auth);
     await settle(null);
     expect(screen.queryByRole('button', { name: 'Sign out' })).not.toBeInTheDocument();

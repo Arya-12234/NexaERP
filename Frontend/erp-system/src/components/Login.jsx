@@ -6,9 +6,9 @@ import {
   sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
-  signOut,
 } from 'firebase/auth';
 import { useNavigate } from 'react-router-dom';
+import { endApiSession } from '../erpAuth';
 import { User, EyeOff, Loader2 } from 'lucide-react';
 
 const Login = ({ signedIn = false, email: signedInEmail = '' }) => {
@@ -70,7 +70,7 @@ const Login = ({ signedIn = false, email: signedInEmail = '' }) => {
   const handleSignOut = async () => {
     setSigningOut(true);
     try {
-      await signOut(auth);
+      await endApiSession();
     } catch (error) {
       console.error(error.code);
       alert(error.message);

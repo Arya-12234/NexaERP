@@ -63,8 +63,14 @@ class JournalEntrySerializer(serializers.ModelSerializer):
                 'A journal entry must contain at least 2 lines.'
             )
 
-        total_debit  = sum(Decimal(str(l.get('debit',  0))) for l in lines)
-        total_credit = sum(Decimal(str(l.get('credit', 0))) for l in lines)
+        total_debit = sum(
+            (Decimal(str(line.get('debit', 0) or 0)) for line in lines),
+            Decimal('0.00'),
+        )
+        total_credit = sum(
+            (Decimal(str(line.get('credit', 0) or 0)) for line in lines),
+            Decimal('0.00'),
+        )
 
         if total_debit != total_credit:
             raise serializers.ValidationError(
@@ -73,8 +79,13 @@ class JournalEntrySerializer(serializers.ModelSerializer):
             )
 
         for line in lines:
-            d = Decimal(str(line.get('debit',  0)))
-            c = Decimal(str(line.get('credit', 0)))
+            account = line.get('account')
+            if account is not None and not account.is_active:
+                raise serializers.ValidationError(
+                    'Inactive accounts cannot be used on a journal line.'
+                )
+            d = Decimal(str(line.get('debit', 0) or 0))
+            c = Decimal(str(line.get('credit', 0) or 0))
             if d > 0 and c > 0:
                 raise serializers.ValidationError(
                     'A single line cannot carry both a debit and a credit.'
